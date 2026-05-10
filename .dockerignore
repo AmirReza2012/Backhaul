@@ -1,0 +1,9 @@
+.git
+.github
+*.md
+benchmark/
+backhaul
+backhaul.exe
+dist/
+certs/
+config/*.json
