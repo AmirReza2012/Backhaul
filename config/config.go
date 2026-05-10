@@ -70,6 +70,7 @@ type ClientConfig struct {
 	MSS              int           `toml:"mss"`
 	SO_RCVBUF        int           `toml:"so_rcvbuf"`
 	SO_SNDBUF        int           `toml:"so_sndbuf"`
+	BindIface        string        `toml:"iface"`
 }
 
 // Config represents the complete configuration, including both server and client settings.

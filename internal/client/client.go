@@ -4,11 +4,10 @@ import (
 	"context"
 	"time"
 
-	"github.com/musix/backhaul/internal/utils"
-
 	"github.com/musix/backhaul/config"
-
 	"github.com/musix/backhaul/internal/client/transport"
+	"github.com/musix/backhaul/internal/utils"
+	"github.com/musix/backhaul/internal/utils/network"
 
 	"net/http"
 	_ "net/http/pprof"
@@ -46,6 +45,14 @@ func (c *Client) Start() {
 
 	c.logger.Infof("client with remote address %s started successfully", c.config.RemoteAddr)
 
+	bindAddr, err := network.ResolveBindAddr(c.config.BindIface)
+	if err != nil {
+		c.logger.Fatalf("iface: %v", err)
+	}
+	if bindAddr != "" {
+		c.logger.Infof("binding outbound connections to interface %s (%s)", c.config.BindIface, bindAddr)
+	}
+
 	switch c.config.Transport {
 	case config.TCP:
 		tcpConfig := &transport.TcpConfig{
@@ -63,6 +70,7 @@ func (c *Client) Start() {
 			MSS:            c.config.MSS,
 			SO_RCVBUF:      c.config.SO_RCVBUF,
 			SO_SNDBUF:      c.config.SO_SNDBUF,
+			BindAddr:       bindAddr,
 		}
 		tcpClient := transport.NewTCPClient(c.ctx, tcpConfig, c.logger)
 		go tcpClient.Start()
@@ -87,6 +95,7 @@ func (c *Client) Start() {
 			MSS:              c.config.MSS,
 			SO_RCVBUF:        c.config.SO_RCVBUF,
 			SO_SNDBUF:        c.config.SO_SNDBUF,
+			BindAddr:         bindAddr,
 		}
 		tcpMuxClient := transport.NewMuxClient(c.ctx, tcpMuxConfig, c.logger)
 		go tcpMuxClient.Start()
@@ -106,6 +115,7 @@ func (c *Client) Start() {
 			Mode:           c.config.Transport,
 			AggressivePool: c.config.AggressivePool,
 			EdgeIP:         c.config.EdgeIP,
+			BindAddr:       bindAddr,
 		}
 		WsClient := transport.NewWSClient(c.ctx, WsConfig, c.logger)
 		go WsClient.Start()
@@ -129,6 +139,7 @@ func (c *Client) Start() {
 			Mode:             c.config.Transport,
 			AggressivePool:   c.config.AggressivePool,
 			EdgeIP:           c.config.EdgeIP,
+			BindAddr:         bindAddr,
 		}
 		wsMuxClient := transport.NewWSMuxClient(c.ctx, wsMuxConfig, c.logger)
 		go wsMuxClient.Start()
@@ -144,6 +155,7 @@ func (c *Client) Start() {
 			WebPort:        c.config.WebPort,
 			SnifferLog:     c.config.SnifferLog,
 			AggressivePool: c.config.AggressivePool,
+			BindAddr:       bindAddr,
 		}
 		udpClient := transport.NewUDPClient(c.ctx, udpConfig, c.logger)
 		go udpClient.Start()
