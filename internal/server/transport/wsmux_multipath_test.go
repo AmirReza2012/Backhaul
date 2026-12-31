@@ -1998,7 +1998,7 @@ func TestWSMuxHealthySessionNotEvictedByFalsePositives(t *testing.T) {
 	}
 
 	// 3. A hung remote backend while another stream on the same session actively receives
-	// remote bytes must NOT falsely blame or evict the healthy tunnel session.
+	// remote bytes must NOT falsely blame, suspect-scale, or evict the healthy tunnel session.
 	activeEcho, err := net.DialTimeout("tcp", echoFwd, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial active echo: %v", err)
@@ -2010,7 +2010,7 @@ func TestWSMuxHealthySessionNotEvictedByFalsePositives(t *testing.T) {
 			t.Fatalf("dial silent backend: %v", err)
 		}
 		_, _ = silentConn.Write([]byte("wait-forever"))
-		// Drive remote progress on the same session while silentConn waits.
+		// Drive remote progress on the same session while silentConn waits past StallThreshold.
 		time.Sleep(80 * time.Millisecond)
 		msg := []byte("keep-progress-alive")
 		_ = activeEcho.SetDeadline(time.Now().Add(2 * time.Second))
@@ -2022,13 +2022,16 @@ func TestWSMuxHealthySessionNotEvictedByFalsePositives(t *testing.T) {
 			t.Fatalf("active echo read: %v", err)
 		}
 		time.Sleep(100 * time.Millisecond)
+		// Issuing a new stream while silentConn is still open past StallThreshold must not
+		// treat the healthy session as suspect or trigger unnecessary pool expansion.
+		echoRoundTrip(t, echoFwd, []byte("concurrent-while-silent-open"))
 		_ = silentConn.Close()
 	}
 
-	// Give any deferred handlers time to settle, then verify session #0 was never evicted.
+	// Give any deferred handlers time to settle, then verify session #0 was never evicted or scaled.
 	time.Sleep(150 * time.Millisecond)
 	if proxy.TunnelClosed(0) || proxy.TotalTunnels() != 1 {
-		t.Fatalf("healthy session was falsely evicted (closed=%v, totalTunnels=%d)", proxy.TunnelClosed(0), proxy.TotalTunnels())
+		t.Fatalf("healthy session was falsely evicted or expanded (closed=%v, totalTunnels=%d)", proxy.TunnelClosed(0), proxy.TotalTunnels())
 	}
 	echoRoundTrip(t, echoFwd, []byte("still-on-original-session"))
 }

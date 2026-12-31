@@ -426,3 +426,157 @@ func TestSchedulerSnapshotHealthCountsAndLoopbackExclusion(t *testing.T) {
 		t.Fatalf("expected per-session loopback TCP info in /api/paths Sessions, got %+v", proxied.Sessions)
 	}
 }
+
+func TestStreamHealthObserverSuspectSuppressedAndSupersededByProgress(t *testing.T) {
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		tcpProbe: func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+	registerTestPath(sc, "p1", 1, 1, 1)
+
+	s0, r0, c0 := newTestSmuxPair(t)
+	defer c0()
+	ts := sc.addSession("p1", "test-client", 1, 1, 1, 1, r0, s0, 16)
+
+	// Case 1: remote progress arrives AFTER first local data, BEFORE suspect timer fires -> markSuspect skipped.
+	obs1 := newStreamHealthObserver(ts, 50*time.Millisecond)
+	obs1.onFirstLocalData()
+	ts.recordRemoteProgress(time.Now().Add(time.Millisecond).UnixNano())
+	time.Sleep(90 * time.Millisecond)
+	if ts.hasActiveSuspect() || ts.suspectStreams.Load() != 0 {
+		t.Fatalf("expected markSuspect to be suppressed when session already made remote progress")
+	}
+	obs1.clearSuspect()
+
+	// Case 2: stream becomes suspect first, then another stream records remote progress ->
+	// penalty is immediately superseded and snapshot reports healthy.
+	obs2 := newStreamHealthObserver(ts, 30*time.Millisecond)
+	obs2.onFirstLocalData()
+	time.Sleep(70 * time.Millisecond)
+	if !ts.hasActiveSuspect() || !ts.isPenalized(time.Now().UnixNano()) {
+		t.Fatalf("expected ts to be suspect before remote progress")
+	}
+	ts.recordRemoteProgress(time.Now().Add(time.Millisecond).UnixNano())
+	if ts.hasActiveSuspect() || ts.isPenalized(time.Now().UnixNano()) {
+		t.Fatalf("expected subsequent remote progress to supersede in-flight suspect penalty")
+	}
+	rep := sc.snapshot()
+	if rep.Paths[0].HealthySessions != 1 || rep.Paths[0].SuspectSessions != 0 || rep.Paths[0].Sessions[0].Health != "healthy" {
+		t.Fatalf("expected snapshot to report healthy after progress superseded suspect, got %+v", rep.Paths[0])
+	}
+	obs2.clearSuspect()
+}
+
+func TestSelectSessionFallbackPrefersNonTCPDegraded(t *testing.T) {
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		tcpProbe: func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+	registerTestPath(sc, "p1", 1, 1, 2)
+
+	s0, r0, c0 := newTestSmuxPair(t)
+	defer c0()
+	s1, r1, c1 := newTestSmuxPair(t)
+	defer c1()
+	ts0 := sc.addSession("p1", "test-client", 1, 1, 1, 2, r0, s0, 16)
+	ts1 := sc.addSession("p1", "test-client", 1, 1, 1, 2, r1, s1, 16)
+
+	// Session 0 is kernel-confirmed tcpDegraded; session 1 only has an uncorroborated suspect stream.
+	ts0.tcpDegraded.Store(true)
+	ts1.markSuspect(time.Now().UnixNano())
+
+	for i := 0; i < 4; i++ {
+		ts, _, res := sc.acquireSession(true, nil)
+		if res != acquireOK || ts.id != ts1.id {
+			t.Fatalf("iteration %d: expected non-tcpDegraded suspect session %d over tcpDegraded %d, got %v (res=%v)", i, ts1.id, ts0.id, ts, res)
+		}
+		ts.releaseStream()
+	}
+}
+
+func TestRecordSessionStallIndependentWindows(t *testing.T) {
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		stallCooldown:        200 * time.Millisecond,
+		maxStallsBeforeEvict: 2,
+		tcpProbe:             func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+	registerTestPath(sc, "p1", 1, 1, 1)
+
+	s0, r0, c0 := newTestSmuxPair(t)
+	defer c0()
+	ts := sc.addSession("p1", "test-client", 1, 1, 1, 1, r0, s0, 16)
+
+	t0 := time.Now()
+	// Two concurrent streams started in the same burst window (t0 and t0+10ms) both fail at t0+2s.
+	r1 := sc.recordSessionStall(ts, t0.Add(2*time.Second), t0.UnixNano())
+	if r1.evicted || r1.strikes != 1 {
+		t.Fatalf("expected strike 1 cooldown, got %+v", r1)
+	}
+	r2 := sc.recordSessionStall(ts, t0.Add(2100*time.Millisecond), t0.Add(10*time.Millisecond).UnixNano())
+	if r2.evicted || r2.strikes != 1 || ts.closed.Load() {
+		t.Fatalf("expected overlapping burst stall not to double-strike or evict, got %+v", r2)
+	}
+
+	// An independent stream started AFTER the first stall (t0+3s) stalls -> strike 2 -> evicted.
+	r3 := sc.recordSessionStall(ts, t0.Add(5*time.Second), t0.Add(3*time.Second).UnixNano())
+	if !r3.evicted || r3.strikes != 2 || !ts.closed.Load() {
+		t.Fatalf("expected independent second stall window to evict, got %+v", r3)
+	}
+}
+
+func TestProbeSessionsHealthHealthyCountIgnoresUnsupportedAndPenalized(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		probeMap = make(map[net.Conn]network.TCPHealthInfo)
+	)
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		tcpDegradedEvictTicks: 3,
+		tcpProbe: func(c net.Conn) network.TCPHealthInfo {
+			mu.Lock()
+			defer mu.Unlock()
+			return probeMap[c]
+		},
+	})
+	defer sc.closeAll()
+	registerTestPath(sc, "p1", 1, 1, 3)
+
+	s0, r0, c0 := newTestSmuxPair(t)
+	defer c0()
+	s1, r1, c1 := newTestSmuxPair(t)
+	defer c1()
+	s2, r2, c2 := newTestSmuxPair(t)
+	defer c2()
+	ts0 := sc.addSession("p1", "test-client", 1, 1, 1, 3, r0, s0, 16)
+	ts1 := sc.addSession("p1", "test-client", 1, 1, 1, 3, r1, s1, 16)
+	ts2 := sc.addSession("p1", "test-client", 1, 1, 1, 3, r2, s2, 16)
+
+	degradedInfo := network.TCPHealthInfo{Supported: true, Established: true, RTO: 3200 * time.Millisecond, SndCwnd: 2}
+	healthyInfo := network.TCPHealthInfo{Supported: true, Established: true, RTO: 200 * time.Millisecond, SndCwnd: 10}
+
+	// ts0 is degraded; ts1 probe fails/unsupported; ts2 has healthy TCP_INFO but is in stall cooldown.
+	// Neither ts1 nor ts2 should count as a healthy sibling, so ts0 must NOT be evicted.
+	ts2.cooldownUntilNs.Store(time.Now().Add(time.Minute).UnixNano())
+	mu.Lock()
+	probeMap[r0] = degradedInfo
+	probeMap[r1] = network.TCPHealthInfo{Supported: false}
+	probeMap[r2] = healthyInfo
+	mu.Unlock()
+
+	for i := 0; i < 4; i++ {
+		if ev, _ := sc.probeSessionsHealth(); len(ev) != 0 {
+			t.Fatalf("tick %d: expected no eviction when siblings are unsupported or penalized, got %+v", i+1, ev)
+		}
+	}
+	if ts0.closed.Load() {
+		t.Fatalf("ts0 should not be evicted without a truly healthy sibling")
+	}
+
+	// Once ts2 leaves cooldown, ts0 is evicted on the next tick.
+	ts2.cooldownUntilNs.Store(0)
+	ev, _ := sc.probeSessionsHealth()
+	if len(ev) != 1 || ev[0].sessionID != ts0.id || !ts0.closed.Load() {
+		t.Fatalf("expected ts0 eviction once ts2 is healthy and unpenalized, got %+v", ev)
+	}
+	_ = ts1
+}

@@ -364,11 +364,7 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 			if entry.closed.Load() {
 				continue
 			}
-			if out, ok := outcomes[entry]; ok {
-				if out.level == network.TCPHealthHealthy {
-					healthyCount++
-				}
-			} else if !entry.tcpDegraded.Load() {
+			if out, ok := outcomes[entry]; ok && out.level == network.TCPHealthHealthy {
 				healthyCount++
 			}
 		}

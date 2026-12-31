@@ -34,9 +34,13 @@ type trackedSession struct {
 	lastIdleNs        atomic.Int64
 	maxStreams        int32
 	closed            atomic.Bool
+	healthMu          sync.Mutex
+	stallOpActive     atomic.Int32
 	consecutiveStalls atomic.Int32
 	cooldownUntilNs   atomic.Int64
 	lastProgressNs    atomic.Int64
+	lastSuspectNs     atomic.Int64
+	lastStallNs       atomic.Int64
 	suspectStreams    atomic.Int32
 	tcpDegraded       atomic.Bool
 	tcpDegradedTicks  atomic.Int32
@@ -54,9 +58,35 @@ func (ts *trackedSession) releaseStream() {
 	}
 }
 
+func (ts *trackedSession) markSuspect(nowNs int64) {
+	for {
+		cur := ts.lastSuspectNs.Load()
+		if cur >= nowNs {
+			break
+		}
+		if ts.lastSuspectNs.CompareAndSwap(cur, nowNs) {
+			break
+		}
+	}
+	ts.suspectStreams.Add(1)
+}
+
+// hasActiveSuspect reports whether the session has an in-flight suspect stream
+// that has not been superseded by remote progress on any stream of the session.
+func (ts *trackedSession) hasActiveSuspect() bool {
+	if ts.suspectStreams.Load() <= 0 {
+		return false
+	}
+	lastProg := ts.lastProgressNs.Load()
+	if lastProg == 0 {
+		return true
+	}
+	return lastProg < ts.lastSuspectNs.Load()
+}
+
 func (ts *trackedSession) isPenalized(nowNs int64) bool {
 	return ts.cooldownUntilNs.Load() > nowNs ||
-		ts.suspectStreams.Load() > 0 ||
+		ts.hasActiveSuspect() ||
 		ts.tcpDegraded.Load()
 }
 
@@ -70,12 +100,15 @@ func (ts *trackedSession) recordRemoteProgress(nowNs int64) {
 			break
 		}
 	}
-	if ts.consecutiveStalls.Load() != 0 {
-		ts.consecutiveStalls.Store(0)
+	// Fast lock-free path when no stall penalty is active or concurrently updating.
+	if ts.consecutiveStalls.Load() == 0 && ts.cooldownUntilNs.Load() == 0 && ts.stallOpActive.Load() == 0 {
+		return
 	}
-	if ts.cooldownUntilNs.Load() != 0 {
-		ts.cooldownUntilNs.Store(0)
-	}
+	ts.healthMu.Lock()
+	ts.consecutiveStalls.Store(0)
+	ts.cooldownUntilNs.Store(0)
+	ts.lastStallNs.Store(0)
+	ts.healthMu.Unlock()
 }
 
 type serverPathState struct {
@@ -504,9 +537,44 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 		sc.mu.Unlock()
 		return stallRecordResult{}
 	}
+
+	ts.healthMu.Lock()
+	ts.stallOpActive.Add(1)
 	if firstLocalDataNs > 0 && ts.lastProgressNs.Load() >= firstLocalDataNs {
+		ts.stallOpActive.Add(-1)
+		ts.healthMu.Unlock()
 		sc.mu.Unlock()
 		return stallRecordResult{}
+	}
+
+	// Overlapping 0-byte timeouts from the same concurrent burst (streams that
+	// started at or before the previous strike) do not advance the strike count
+	// unless kernel TCP_INFO independently corroborates transport degradation.
+	prevStallNs := ts.lastStallNs.Load()
+	if firstLocalDataNs > 0 && prevStallNs > 0 && firstLocalDataNs <= prevStallNs && level == network.TCPHealthHealthy {
+		curStrikes := ts.consecutiveStalls.Load()
+		cooldown := sc.stallCooldown * time.Duration(curStrikes)
+		if cooldown <= 0 {
+			cooldown = sc.stallCooldown
+		}
+		const maxStallCooldown = 30 * time.Second
+		if cooldown > maxStallCooldown {
+			cooldown = maxStallCooldown
+		}
+		untilNs := now.Add(cooldown).UnixNano()
+		if untilNs > ts.cooldownUntilNs.Load() {
+			ts.cooldownUntilNs.Store(untilNs)
+		}
+		ts.stallOpActive.Add(-1)
+		ts.healthMu.Unlock()
+		sc.mu.Unlock()
+		return stallRecordResult{
+			evicted:  false,
+			strikes:  curStrikes,
+			cooldown: cooldown,
+			tcpLevel: level,
+			tcpInfo:  info,
+		}
 	}
 
 	p := sc.paths[ts.pathName]
@@ -515,6 +583,7 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 	}
 
 	strikes := ts.consecutiveStalls.Add(1)
+	ts.lastStallNs.Store(now.UnixNano())
 	if level != network.TCPHealthHealthy {
 		ts.tcpDegraded.Store(true)
 	}
@@ -530,6 +599,8 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 				sc.maybeQueueScaleLocked(p, now, &scaleTargets)
 			}
 		}
+		ts.stallOpActive.Add(-1)
+		ts.healthMu.Unlock()
 		sc.mu.Unlock()
 		go ts.forceClose()
 		sc.fireOnChange()
@@ -548,6 +619,8 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 		cooldown = maxStallCooldown
 	}
 	ts.cooldownUntilNs.Store(now.Add(cooldown).UnixNano())
+	ts.stallOpActive.Add(-1)
+	ts.healthMu.Unlock()
 	sc.mu.Unlock()
 
 	return stallRecordResult{
@@ -610,6 +683,7 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 	}
 
 	now := time.Now()
+	nowNs := now.UnixNano()
 	var (
 		victims      []*trackedSession
 		evicted      []evictedSessionInfo
@@ -621,11 +695,7 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 	for _, p := range sc.paths {
 		healthyCount := 0
 		for _, ts := range p.sessions {
-			if out, ok := outcomes[ts]; ok {
-				if out.level == network.TCPHealthHealthy {
-					healthyCount++
-				}
-			} else if !ts.tcpDegraded.Load() {
+			if out, ok := outcomes[ts]; ok && out.level == network.TCPHealthHealthy && !ts.isPenalized(nowNs) {
 				healthyCount++
 			}
 		}
@@ -802,12 +872,33 @@ func (sc *pathScheduler) selectSessionLocked(p *serverPathState, nowNs int64) (
 
 	start := int(p.sessionRR % uint64(n))
 
+	type fallbackScore struct {
+		strikes     int32
+		tcpDegraded int
+		inCooldown  int
+		suspect     int32
+		coolUntilNs int64
+	}
+	betterFallback := func(a, b fallbackScore) bool {
+		if a.strikes != b.strikes {
+			return a.strikes < b.strikes
+		}
+		if a.tcpDegraded != b.tcpDegraded {
+			return a.tcpDegraded < b.tcpDegraded
+		}
+		if a.inCooldown != b.inCooldown {
+			return a.inCooldown < b.inCooldown
+		}
+		if a.suspect != b.suspect {
+			return a.suspect < b.suspect
+		}
+		return a.coolUntilNs < b.coolUntilNs
+	}
+
 	var (
-		bestFallback        *trackedSession
-		bestFallbackIdx     = -1
-		bestFallbackStrikes int32
-		bestFallbackSuspect int32
-		bestFallbackCool    int64
+		bestFallback      *trackedSession
+		bestFallbackIdx   = -1
+		bestFallbackScore fallbackScore
 	)
 
 	for offset := 0; offset < n; offset++ {
@@ -834,18 +925,24 @@ func (sc *pathScheduler) selectSessionLocked(p *serverPathState, nowNs int64) (
 			continue
 		}
 
-		strikes := ts.consecutiveStalls.Load()
-		suspect := ts.suspectStreams.Load()
 		cool := ts.cooldownUntilNs.Load()
-		if bestFallback == nil ||
-			strikes < bestFallbackStrikes ||
-			(strikes == bestFallbackStrikes && suspect < bestFallbackSuspect) ||
-			(strikes == bestFallbackStrikes && suspect == bestFallbackSuspect && cool < bestFallbackCool) {
+		score := fallbackScore{
+			strikes:     ts.consecutiveStalls.Load(),
+			coolUntilNs: cool,
+		}
+		if ts.tcpDegraded.Load() {
+			score.tcpDegraded = 1
+		}
+		if cool > nowNs {
+			score.inCooldown = 1
+		}
+		if ts.hasActiveSuspect() {
+			score.suspect = ts.suspectStreams.Load()
+		}
+		if bestFallback == nil || betterFallback(score, bestFallbackScore) {
 			bestFallback = ts
 			bestFallbackIdx = idx
-			bestFallbackStrikes = strikes
-			bestFallbackSuspect = suspect
-			bestFallbackCool = cool
+			bestFallbackScore = score
 		}
 	}
 
@@ -1059,7 +1156,10 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 					coolRemMs = 1
 				}
 			}
-			suspect := int(ts.suspectStreams.Load())
+			suspect := 0
+			if ts.hasActiveSuspect() {
+				suspect = int(ts.suspectStreams.Load())
+			}
 			tcpDeg := ts.tcpDegraded.Load()
 
 			health := "healthy"

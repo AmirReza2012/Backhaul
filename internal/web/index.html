@@ -224,6 +224,10 @@
 
     <script>
         const expandedPaths = new Set();
+        let snifferDisabled = false;
+        let lastPathsReport = null;
+        let lastPathsUpdatedAt = null;
+        let pathsFetchError = false;
 
         function el(tag, className, text) {
             const node = document.createElement(tag);
@@ -262,10 +266,12 @@
         }
 
         async function fetchData() {
+            if (snifferDisabled) return;
             const tableBody = document.querySelector('#port-usage-table tbody');
             try {
                 const response = await fetch('/data');
                 if (response.status === 404) {
+                    snifferDisabled = true;
                     setSingleTableMessage(tableBody, 2, 'Sniffer disabled');
                     return;
                 }
@@ -388,6 +394,12 @@
                 ? ('Active Tier: ' + report.active_priority_tier)
                 : 'Active Tier: none';
             meta.appendChild(badge(tierLabel, report.active_priority_tier > 0 ? 'ok' : 'err'));
+            if (pathsFetchError) {
+                const staleLabel = lastPathsUpdatedAt
+                    ? ('Stale — last updated ' + lastPathsUpdatedAt.toLocaleTimeString())
+                    : 'Stale — fetch failed';
+                meta.appendChild(badge(staleLabel, 'err'));
+            }
 
             tbody.textContent = '';
             report.paths.forEach(p => {
@@ -503,11 +515,18 @@
         async function fetchPaths() {
             try {
                 const response = await fetch('/api/paths');
-                if (!response.ok) return;
+                if (!response.ok) throw new Error('HTTP ' + response.status);
                 const report = await response.json();
+                lastPathsReport = report;
+                lastPathsUpdatedAt = new Date();
+                pathsFetchError = false;
                 renderPaths(report);
             } catch (error) {
                 console.error('Error fetching paths:', error);
+                pathsFetchError = true;
+                if (lastPathsReport) {
+                    renderPaths(lastPathsReport);
+                }
             }
         }
 

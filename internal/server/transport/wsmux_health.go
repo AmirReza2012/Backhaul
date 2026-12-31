@@ -72,8 +72,13 @@ func (obs *streamHealthObserver) markSuspect() {
 	if obs.closed || obs.gotRemoteData.Load() || obs.markedSuspect {
 		return
 	}
+	// If another stream on this session already received remote bytes since our
+	// caller sent data, the underlying tunnel socket is alive; do not penalize.
+	if obs.sess.lastProgressNs.Load() >= obs.firstLocalDataNs {
+		return
+	}
 	obs.markedSuspect = true
-	obs.sess.suspectStreams.Add(1)
+	obs.sess.markSuspect(time.Now().UnixNano())
 }
 
 func (obs *streamHealthObserver) onFirstRemoteData() {

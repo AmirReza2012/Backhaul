@@ -207,7 +207,7 @@ func WritePrometheusMetrics(w io.Writer, report PathStatusReport) {
 	}
 	escapedRole := escapePromLabel(role)
 
-	fmt.Fprintln(w, "# HELP backhaul_active_priority_tier Lowest priority tier currently serving healthy sessions (0 if all paths are down).")
+	fmt.Fprintln(w, "# HELP backhaul_active_priority_tier Lowest priority tier currently serving live sessions (0 if all paths are down).")
 	fmt.Fprintln(w, "# TYPE backhaul_active_priority_tier gauge")
 	fmt.Fprintf(w, "backhaul_active_priority_tier{role=\"%s\"} %d\n", escapedRole, report.ActivePriorityTier)
 

@@ -203,4 +203,26 @@ func TestClientProbeSessionsHealthAndPathStatus(t *testing.T) {
 	if pLoop.HealthySessions != 1 || pLoop.DegradedSessions != 0 {
 		t.Fatalf("expected loopback recovery to clear degraded flag, got %+v", pLoop)
 	}
+
+	// An unsupported/failed probe on a sibling session must NOT count as a healthy sibling
+	// and must NOT cause eviction of a degraded session.
+	s3, r3, c3 := newTestClientSmux(t)
+	defer c3()
+	e3 := &clientSessionEntry{id: client.nextSessionID.Add(1), session: s3, rawConn: r3}
+	w.sessMu.Lock()
+	w.sessions[s3] = e3
+	w.sessMu.Unlock()
+
+	mu.Lock()
+	probeMap[r2] = degradedInfo
+	probeMap[r3] = network.TCPHealthInfo{Supported: false}
+	mu.Unlock()
+	for i := 0; i < 4; i++ {
+		if ev := client.probeSessionsHealth(); len(ev) != 0 {
+			t.Fatalf("tick %d: unsupported sibling probe must not count as healthy sibling, got eviction %+v", i+1, ev)
+		}
+	}
+	if e2.closed.Load() {
+		t.Fatalf("e2 should not have been evicted with only an unsupported-probe sibling")
+	}
 }
