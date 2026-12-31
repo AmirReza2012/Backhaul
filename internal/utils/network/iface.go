@@ -148,12 +148,37 @@ func resolveLocalAddr(network, addr string) (net.Addr, error) {
 	}
 }
 
+// partialDeadline divides the remaining time before deadline across
+// addrsRemaining dial candidates so a blackholed first address cannot starve
+// subsequent failover addresses.
+func partialDeadline(now, deadline time.Time, addrsRemaining int) time.Time {
+	if deadline.IsZero() || addrsRemaining <= 1 {
+		return deadline
+	}
+	timeRemaining := deadline.Sub(now)
+	if timeRemaining <= 0 {
+		return deadline
+	}
+	timeout := timeRemaining / time.Duration(addrsRemaining)
+	const saneMinimum = 2 * time.Second
+	if timeout < saneMinimum {
+		if half := timeRemaining / 2; saneMinimum > half {
+			if timeout < half {
+				timeout = half
+			}
+		} else {
+			timeout = saneMinimum
+		}
+	}
+	return now.Add(timeout)
+}
+
 // selectInterfaceBindAddr chooses an interface address formatted with
 // net.JoinHostPort matching the address family of remoteIP (IPv6 when remoteIP
 // is non-nil and not IPv4; IPv4 otherwise).
 func selectInterfaceBindAddr(device string, flags net.Flags, addrs []net.Addr, remoteIP net.IP) (string, error) {
 	wantIPv6 := remoteIP != nil && remoteIP.To4() == nil
-	allowLoopback := flags&net.FlagLoopback != 0 || (remoteIP != nil && remoteIP.IsLoopback())
+	allowLoopback := (remoteIP == nil && flags&net.FlagLoopback != 0) || (remoteIP != nil && remoteIP.IsLoopback())
 	wantLinkLocal := remoteIP != nil && remoteIP.IsLinkLocalUnicast()
 	wantPrivate := remoteIP != nil && remoteIP.IsPrivate()
 
@@ -186,12 +211,6 @@ func selectInterfaceBindAddr(device string, flags net.Flags, addrs []net.Addr, r
 				continue
 			}
 			if wantLinkLocal {
-				continue
-			}
-			if ip.IsLoopback() {
-				if remoteIP != nil && remoteIP.IsLoopback() {
-					return net.JoinHostPort(ip.String(), "0"), nil
-				}
 				continue
 			}
 			if ip.IsPrivate() != wantPrivate {

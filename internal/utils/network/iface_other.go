@@ -42,6 +42,12 @@ func prepareDeviceBinding(netw string, remoteIP net.IP, device string) (net.Addr
 	return localAddr, nil, nil
 }
 
+type dialCandidate struct {
+	ipNetwork    string
+	localAddr    net.Addr
+	remoteTarget string
+}
+
 func dialDeviceContext(
 	ctx context.Context,
 	baseNetwork string,
@@ -95,6 +101,7 @@ func dialDeviceContext(
 		}
 	}
 
+	var candidates []dialCandidate
 	var lastErr error
 	for _, ipAddr := range ips {
 		ipNetwork := baseNetwork
@@ -118,8 +125,25 @@ func dialDeviceContext(
 			continue
 		}
 
-		remoteTarget := net.JoinHostPort(ipAddr.String(), port)
-		conn, err := buildDialer(localAddr, nil).DialContext(dialCtx, ipNetwork, remoteTarget)
+		candidates = append(candidates, dialCandidate{
+			ipNetwork:    ipNetwork,
+			localAddr:    localAddr,
+			remoteTarget: net.JoinHostPort(ipAddr.String(), port),
+		})
+	}
+
+	for i, cand := range candidates {
+		attemptCtx := dialCtx
+		var attemptCancel context.CancelFunc
+		if deadline, ok := dialCtx.Deadline(); ok && len(candidates)-i > 1 {
+			attemptDeadline := partialDeadline(time.Now(), deadline, len(candidates)-i)
+			attemptCtx, attemptCancel = context.WithDeadline(dialCtx, attemptDeadline)
+		}
+
+		conn, err := buildDialer(cand.localAddr, nil).DialContext(attemptCtx, cand.ipNetwork, cand.remoteTarget)
+		if attemptCancel != nil {
+			attemptCancel()
+		}
 		if err == nil {
 			return conn, nil
 		}

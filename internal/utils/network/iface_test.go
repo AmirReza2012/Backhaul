@@ -330,6 +330,22 @@ func TestSelectInterfaceBindAddr(t *testing.T) {
 			want:     "[::1]:0",
 		},
 		{
+			name:      "loopback interface refuses 127.0.0.1 for global ipv4 remote",
+			device:    "lo0",
+			flags:     net.FlagUp | net.FlagLoopback,
+			addrs:     []net.Addr{mustCIDR("127.0.0.1/8")},
+			remoteIP:  net.ParseIP("1.1.1.1"),
+			wantError: true,
+		},
+		{
+			name:     "loopback interface selects routable ipv4 alias for global remote",
+			device:   "lo0",
+			flags:    net.FlagUp | net.FlagLoopback,
+			addrs:    []net.Addr{mustCIDR("127.0.0.1/8"), mustCIDR("198.51.100.1/32")},
+			remoteIP: net.ParseIP("1.1.1.1"),
+			want:     "198.51.100.1:0",
+		},
+		{
 			name:      "loopback interface refuses ::1 for global ipv6 remote",
 			device:    "lo0",
 			flags:     net.FlagUp | net.FlagLoopback,
@@ -379,6 +395,32 @@ func TestSelectInterfaceBindAddr(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPartialDeadline(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	if got := partialDeadline(now, time.Time{}, 3); !got.IsZero() {
+		t.Fatalf("zero deadline = %v, want zero", got)
+	}
+
+	dl := now.Add(10 * time.Second)
+	if got := partialDeadline(now, dl, 1); !got.Equal(dl) {
+		t.Fatalf("single candidate = %v, want %v", got, dl)
+	}
+
+	if got := partialDeadline(now, dl, 2); got.Sub(now) != 5*time.Second {
+		t.Fatalf("10s / 2 = %v, want 5s", got.Sub(now))
+	}
+
+	if got := partialDeadline(now, dl, 10); got.Sub(now) != 2*time.Second {
+		t.Fatalf("10s / 10 = %v, want 2s floor", got.Sub(now))
+	}
+
+	short := now.Add(1 * time.Second)
+	if got := partialDeadline(now, short, 2); got.Sub(now) != 500*time.Millisecond {
+		t.Fatalf("1s / 2 = %v, want 500ms (must leave room for fallback)", got.Sub(now))
 	}
 }
 
