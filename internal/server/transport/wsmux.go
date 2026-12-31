@@ -45,32 +45,36 @@ type WsMuxTransport struct {
 }
 
 type WsMuxConfig struct {
-	BindAddr         string
-	Token            string
-	SnifferLog       string
-	TLSCertFile      string // Default TLS certificate file
-	TLSKeyFile       string // Default TLS key file
-	TLSCerts         []config.TLSCertConfig
-	TunnelStatus     string
-	Ports            []string
-	Nodelay          bool
-	Sniffer          bool
-	KeepAlive        time.Duration
-	Heartbeat        time.Duration
-	HeartbeatTimeout time.Duration
-	Spillover        bool
-	ScaleCooldown    time.Duration
-	DecayInterval    time.Duration
-	ChannelSize      int
-	MuxCon           int
-	MuxVersion       int
-	MaxFrameSize     int
-	MaxReceiveBuffer int
-	MaxStreamBuffer  int
-	WebPort          int
-	WebAddr          string
-	Mode             config.TransportType // wsmux or wssmux
-	ProxyProtocol    bool
+	BindAddr             string
+	Token                string
+	SnifferLog           string
+	TLSCertFile          string // Default TLS certificate file
+	TLSKeyFile           string // Default TLS key file
+	TLSCerts             []config.TLSCertConfig
+	TunnelStatus         string
+	Ports                []string
+	Nodelay              bool
+	Sniffer              bool
+	KeepAlive            time.Duration
+	Heartbeat            time.Duration
+	HeartbeatTimeout     time.Duration
+	Spillover            bool
+	ScaleCooldown        time.Duration
+	DecayInterval        time.Duration
+	StallThreshold       time.Duration
+	StallCooldown        time.Duration
+	MaxStallsBeforeEvict int
+	HealthProbeInterval  time.Duration
+	ChannelSize          int
+	MuxCon               int
+	MuxVersion           int
+	MaxFrameSize         int
+	MaxReceiveBuffer     int
+	MaxStreamBuffer      int
+	WebPort              int
+	WebAddr              string
+	Mode                 config.TransportType // wsmux or wssmux
+	ProxyProtocol        bool
 }
 
 func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.Logger) *WsMuxTransport {
@@ -109,6 +113,18 @@ func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	if cfg.DecayInterval <= 0 {
 		cfg.DecayInterval = 15 * time.Second
 	}
+	if cfg.StallThreshold <= 0 {
+		cfg.StallThreshold = 1500 * time.Millisecond
+	}
+	if cfg.StallCooldown <= 0 {
+		cfg.StallCooldown = 5 * time.Second
+	}
+	if cfg.MaxStallsBeforeEvict <= 0 {
+		cfg.MaxStallsBeforeEvict = 2
+	}
+	if cfg.HealthProbeInterval <= 0 {
+		cfg.HealthProbeInterval = 2 * time.Second
+	}
 
 	listenAddr := strings.TrimSpace(cfg.WebAddr)
 	if listenAddr == "" && cfg.WebPort > 0 {
@@ -135,7 +151,12 @@ func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 		readyCh:      make(chan struct{}),
 	}
 
-	server.scheduler = newPathScheduler(cfg.ScaleCooldown, server.updateTunnelStatus)
+	server.scheduler = newPathSchedulerWithOptions(schedulerOptions{
+		scaleCooldown:        cfg.ScaleCooldown,
+		stallCooldown:        cfg.StallCooldown,
+		maxStallsBeforeEvict: cfg.MaxStallsBeforeEvict,
+		onChange:             server.updateTunnelStatus,
+	})
 	server.usageMonitor.SetPathStatusProvider(server.PathStatus)
 	return server
 }
@@ -229,6 +250,7 @@ func (s *WsMuxTransport) StartWithError() error {
 	}
 
 	go s.runDecayLoop()
+	go s.runHealthProbeLoop()
 	go s.serveTunnelListener(ln, tlsCfg)
 	s.readyOnce.Do(func() { close(s.readyCh) })
 	return nil
@@ -251,6 +273,25 @@ func (s *WsMuxTransport) runDecayLoop() {
 		case <-ticker.C:
 			if drained := s.scheduler.decaySurplusSessions(s.config.DecayInterval); drained > 0 {
 				s.logger.Debugf("drained %d idle surplus session(s)", drained)
+			}
+		}
+	}
+}
+
+func (s *WsMuxTransport) runHealthProbeLoop() {
+	ticker := time.NewTicker(s.config.HealthProbeInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			evicted, scaleTargets := s.scheduler.probeSessionsHealth()
+			triggerScaleChannels(scaleTargets)
+			for _, ev := range evicted {
+				s.logger.Warnf("path %q: evicting degraded TCP session #%d (rto=%s, rtt=%s, cwnd=%d, unacked=%d, retrans=%d, lost=%d, backoff=%d, retransmits=%d)",
+					ev.pathName, ev.sessionID, ev.info.RTO, ev.info.RTT, ev.info.SndCwnd, ev.info.Unacked, ev.info.Retrans, ev.info.Lost, ev.info.Backoff, ev.info.Retransmits)
 			}
 		}
 	}
@@ -835,11 +876,25 @@ func (s *WsMuxTransport) dispatchConn(incomingConn LocalTCPConn) {
 		}
 
 		go func(sess *trackedSession, st *smux.Stream, lc net.Conn, port int) {
+			obs := newStreamHealthObserver(sess, s.config.StallThreshold)
 			defer func() {
+				stalled, waited, firstLocalNs := obs.evaluate(s.ctx.Err())
+				if stalled {
+					res := s.scheduler.recordSessionStall(sess, time.Now(), firstLocalNs)
+					triggerScaleChannels(res.scaleTargets)
+					if res.evicted {
+						s.logger.Warnf("path %q: evicting stalled session #%d after %d consecutive 0-byte stall(s) (waited=%s, tcp_rto=%s, tcp_cwnd=%d)",
+							sess.pathName, sess.id, res.strikes, waited.Round(time.Millisecond), res.tcpInfo.RTO, res.tcpInfo.SndCwnd)
+					} else if res.strikes > 0 {
+						s.logger.Debugf("path %q: session #%d recorded 0-byte stall (waited=%s, strikes=%d, cooldown=%s)",
+							sess.pathName, sess.id, waited.Round(time.Millisecond), res.strikes, res.cooldown)
+					}
+				}
+				obs.clearSuspect()
 				sess.releaseStream()
 				s.scheduler.notifyCapacity()
 			}()
-			handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, lc, st, s.logger, s.usageMonitor, port, s.config.Sniffer)
+			handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, obs.wrapLocal(lc), obs.wrapRemote(st), s.logger, s.usageMonitor, port, s.config.Sniffer)
 		}(ts, stream, incomingConn.conn, localPort)
 		return
 	}
