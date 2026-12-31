@@ -21,8 +21,8 @@ var (
 	cancel     context.CancelFunc
 )
 
-// Define the version of the application
-const version = "v0.7.2"
+// Define the version of the application (overridable via -ldflags "-X main.version=...")
+var version = "v0.8.0"
 
 func main() {
 	configPath = flag.String("c", "", "path to the configuration file (TOML format)")
