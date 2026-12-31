@@ -1,19 +1,24 @@
 services:
 
   # Run server: docker compose --profile server up -d
+  # Note: Set `skip_optz = true` in your container configs. In non-privileged Docker
+  # containers `/proc/sys` is read-only even with NET_ADMIN, so tune TCP sysctls on
+  # the host instead.
   backhaul-server:
     build: .
     image: backhaul:latest
     profiles: [server]
+    command: ["-c", "/etc/backhaul/server.toml"]
     volumes:
-      - ./config/server.toml:/etc/backhaul/config.toml:ro
-      - ./certs:/etc/backhaul/certs:ro
+      # Mount the config directory rather than a single file so Backhaul's hotReload()
+      # survives atomic host edits (inode replacement) and server/client configs don't collide.
+      - ./config:/etc/backhaul:ro
+      # Mounted outside /etc/backhaul because /etc/backhaul is read-only.
+      - ./certs:/etc/backhaul-certs:ro
     # host networking gives the tunnel access to all ports without explicit mapping.
     # On Docker Desktop (Mac/Windows) host mode is not supported — use bridge mode
     # instead and add explicit `ports:` entries matching your config's `ports` list.
     network_mode: host
-    cap_add:
-      - NET_ADMIN   # required for skip_optz = false (sysctl TCP tuning)
     ulimits:
       nofile:
         soft: 1048576
@@ -25,11 +30,12 @@ services:
     build: .
     image: backhaul:latest
     profiles: [client]
+    command: ["-c", "/etc/backhaul/client.toml"]
     volumes:
-      - ./config/client.toml:/etc/backhaul/config.toml:ro
+      - ./config:/etc/backhaul:ro
+    # With network_mode: host, client `iface` binding (SO_BINDTODEVICE) works
+    # unprivileged on Linux >= 5.7 (on older kernels < 5.7, add cap_add: [NET_RAW]).
     network_mode: host
-    cap_add:
-      - NET_ADMIN
     ulimits:
       nofile:
         soft: 1048576

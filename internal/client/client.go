@@ -45,12 +45,11 @@ func (c *Client) Start() {
 
 	c.logger.Infof("client with remote address %s started successfully", c.config.RemoteAddr)
 
-	bindAddr, err := network.ResolveBindAddr(c.config.BindIface)
-	if err != nil {
-		c.logger.Fatalf("iface: %v", err)
-	}
-	if bindAddr != "" {
-		c.logger.Infof("binding outbound connections to interface %s (%s)", c.config.BindIface, bindAddr)
+	switch target := network.ParseBindTarget(c.config.BindIface); target.Kind {
+	case network.BindIP:
+		c.logger.Infof("binding outbound connections to local IP %s", target.LocalAddr)
+	case network.BindDevice:
+		c.logger.Infof("binding outbound connections to device %s", target.Device)
 	}
 
 	switch c.config.Transport {
@@ -70,7 +69,7 @@ func (c *Client) Start() {
 			MSS:            c.config.MSS,
 			SO_RCVBUF:      c.config.SO_RCVBUF,
 			SO_SNDBUF:      c.config.SO_SNDBUF,
-			BindAddr:       bindAddr,
+			BindIface:      c.config.BindIface,
 		}
 		tcpClient := transport.NewTCPClient(c.ctx, tcpConfig, c.logger)
 		go tcpClient.Start()
@@ -95,7 +94,7 @@ func (c *Client) Start() {
 			MSS:              c.config.MSS,
 			SO_RCVBUF:        c.config.SO_RCVBUF,
 			SO_SNDBUF:        c.config.SO_SNDBUF,
-			BindAddr:         bindAddr,
+			BindIface:        c.config.BindIface,
 		}
 		tcpMuxClient := transport.NewMuxClient(c.ctx, tcpMuxConfig, c.logger)
 		go tcpMuxClient.Start()
@@ -115,7 +114,7 @@ func (c *Client) Start() {
 			Mode:           c.config.Transport,
 			AggressivePool: c.config.AggressivePool,
 			EdgeIP:         c.config.EdgeIP,
-			BindAddr:       bindAddr,
+			BindIface:      c.config.BindIface,
 		}
 		WsClient := transport.NewWSClient(c.ctx, WsConfig, c.logger)
 		go WsClient.Start()
@@ -139,7 +138,7 @@ func (c *Client) Start() {
 			Mode:             c.config.Transport,
 			AggressivePool:   c.config.AggressivePool,
 			EdgeIP:           c.config.EdgeIP,
-			BindAddr:         bindAddr,
+			BindIface:        c.config.BindIface,
 		}
 		wsMuxClient := transport.NewWSMuxClient(c.ctx, wsMuxConfig, c.logger)
 		go wsMuxClient.Start()
@@ -155,7 +154,7 @@ func (c *Client) Start() {
 			WebPort:        c.config.WebPort,
 			SnifferLog:     c.config.SnifferLog,
 			AggressivePool: c.config.AggressivePool,
-			BindAddr:       bindAddr,
+			BindIface:      c.config.BindIface,
 		}
 		udpClient := transport.NewUDPClient(c.ctx, udpConfig, c.logger)
 		go udpClient.Start()

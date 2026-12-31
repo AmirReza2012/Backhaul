@@ -7,3 +7,4 @@ backhaul.exe
 dist/
 certs/
 config/*.json
+config/*.toml
