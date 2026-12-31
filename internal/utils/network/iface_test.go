@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/musix/backhaul/config"
 )
 
 func TestParseBindTarget(t *testing.T) {
@@ -17,6 +21,7 @@ func TestParseBindTarget(t *testing.T) {
 		wantKind      BindKind
 		wantLocalAddr string
 		wantDevice    string
+		wantZone      string
 	}{
 		{
 			name:     "empty",
@@ -65,6 +70,20 @@ func TestParseBindTarget(t *testing.T) {
 			wantLocalAddr: "[2001:db8::1]:0",
 		},
 		{
+			name:          "zoned ipv6 link-local literal",
+			input:         "fe80::1%eth0",
+			wantKind:      BindIP,
+			wantLocalAddr: "[fe80::1%eth0]:0",
+			wantZone:      "eth0",
+		},
+		{
+			name:          "bracketed zoned ipv6 link-local literal",
+			input:         "[fe80::1%eth0]",
+			wantKind:      BindIP,
+			wantLocalAddr: "[fe80::1%eth0]:0",
+			wantZone:      "eth0",
+		},
+		{
 			name:          "ipv4-mapped ipv6 literal",
 			input:         "::ffff:192.0.2.1",
 			wantKind:      BindIP,
@@ -108,6 +127,9 @@ func TestParseBindTarget(t *testing.T) {
 			if got.Device != tc.wantDevice {
 				t.Fatalf("ParseBindTarget(%q).Device = %q, want %q", tc.input, got.Device, tc.wantDevice)
 			}
+			if got.Zone != tc.wantZone {
+				t.Fatalf("ParseBindTarget(%q).Zone = %q, want %q", tc.input, got.Zone, tc.wantZone)
+			}
 		})
 	}
 }
@@ -123,6 +145,7 @@ func TestDialNetworkForBind(t *testing.T) {
 		{"tcp", "127.0.0.1", "tcp4"},
 		{"tcp", "::1", "tcp6"},
 		{"tcp", "[2001:db8::1]", "tcp6"},
+		{"tcp", "fe80::1%eth0", "tcp6"},
 		{"udp", "", "udp"},
 		{"udp", "warp", "udp"},
 		{"udp", "192.0.2.5", "udp4"},
@@ -243,6 +266,30 @@ func TestSelectInterfaceBindAddr(t *testing.T) {
 			want:     "[2001:db8::5]:0",
 		},
 		{
+			name:     "global ipv6 remote prefers GUA over ULA",
+			device:   "en0",
+			flags:    net.FlagUp,
+			addrs:    []net.Addr{mustCIDR("fd00::1/64"), mustCIDR("2001:db8::5/64")},
+			remoteIP: net.ParseIP("2606:4700::1111"),
+			want:     "[2001:db8::5]:0",
+		},
+		{
+			name:     "ULA ipv6 remote prefers ULA over GUA",
+			device:   "en0",
+			flags:    net.FlagUp,
+			addrs:    []net.Addr{mustCIDR("2001:db8::5/64"), mustCIDR("fd00::1/64")},
+			remoteIP: net.ParseIP("fd00::2"),
+			want:     "[fd00::1]:0",
+		},
+		{
+			name:     "global ipv6 remote falls back to ULA if no GUA",
+			device:   "wg0",
+			flags:    net.FlagUp,
+			addrs:    []net.Addr{mustCIDR("fd00::1/64")},
+			remoteIP: net.ParseIP("2606:4700::1111"),
+			want:     "[fd00::1]:0",
+		},
+		{
 			name:     "link-local ipv6 remote selects link-local with zone",
 			device:   "en0",
 			flags:    net.FlagUp,
@@ -281,6 +328,14 @@ func TestSelectInterfaceBindAddr(t *testing.T) {
 			addrs:    []net.Addr{mustCIDR("127.0.0.1/8"), mustCIDR("::1/128")},
 			remoteIP: net.ParseIP("::1"),
 			want:     "[::1]:0",
+		},
+		{
+			name:      "loopback interface refuses ::1 for global ipv6 remote",
+			device:    "lo0",
+			flags:     net.FlagUp | net.FlagLoopback,
+			addrs:     []net.Addr{mustCIDR("::1/128")},
+			remoteIP:  net.ParseIP("2606:4700::1111"),
+			wantError: true,
 		},
 		{
 			name:     "skips loopback on non-loopback interface",
@@ -432,14 +487,14 @@ func TestTcpDialer_LoopbackIPBinding(t *testing.T) {
 }
 
 func TestTcpDialer_IPv6LoopbackBinding(t *testing.T) {
-	ln, err := net.Listen("tcp6", "[::1]:0")
-	if err != nil {
-		t.Skipf("IPv6 loopback unavailable: %v", err)
-	}
-	defer ln.Close()
-
 	for _, bindIface := range []string{"::1", "[::1]"} {
 		t.Run(bindIface, func(t *testing.T) {
+			ln, err := net.Listen("tcp6", "[::1]:0")
+			if err != nil {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			defer ln.Close()
+
 			accepted := make(chan net.Conn, 1)
 			go func() {
 				conn, err := ln.Accept()
@@ -503,6 +558,36 @@ func TestTcpDialer_ControlErrorPropagation(t *testing.T) {
 	}
 }
 
+func TestTcpDialer_RetryCancellation(t *testing.T) {
+	// Dial a closed loopback port with 3 retries; cancellation must abort the
+	// 1s+2s retry backoff promptly.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	conn, err := TcpDialer(ctx, closedAddr, "127.0.0.1", 2*time.Second, 30*time.Second, true, 3, 0, 0, 0)
+	elapsed := time.Since(start)
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("retry cancellation took %v, expected < 500ms", elapsed)
+	}
+}
+
 func TestUdpDialer_LoopbackIPBinding(t *testing.T) {
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -539,5 +624,156 @@ func TestUdpDialer_LoopbackIPBinding(t *testing.T) {
 	}
 	if string(buf[:n]) != "ping" {
 		t.Fatalf("received %q, want %q", string(buf[:n]), "ping")
+	}
+}
+
+func TestUdpDialer_IPv6LoopbackBinding(t *testing.T) {
+	for _, bindIface := range []string{"::1", "[::1]"} {
+		t.Run(bindIface, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp6", "[::1]:0")
+			if err != nil {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			defer pc.Close()
+
+			conn, err := UdpDialer(context.Background(), pc.LocalAddr().String(), bindIface, 2*time.Second)
+			if err != nil {
+				t.Fatalf("UdpDialer with %q failed: %v", bindIface, err)
+			}
+			defer conn.Close()
+
+			localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+			if !ok {
+				t.Fatalf("expected *net.UDPAddr, got %T", conn.LocalAddr())
+			}
+			if !localAddr.IP.Equal(net.ParseIP("::1")) {
+				t.Fatalf("local IP = %v, want ::1", localAddr.IP)
+			}
+
+			if _, err := conn.Write([]byte("ping6")); err != nil {
+				t.Fatalf("write udp6: %v", err)
+			}
+			if err := pc.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatalf("set deadline: %v", err)
+			}
+			buf := make([]byte, 16)
+			n, _, err := pc.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("read udp6: %v", err)
+			}
+			if string(buf[:n]) != "ping6" {
+				t.Fatalf("received %q, want %q", string(buf[:n]), "ping6")
+			}
+		})
+	}
+}
+
+func TestWebSocketDialer_EdgeIPAndBind(t *testing.T) {
+	tests := []struct {
+		name      string
+		network   string
+		listen    string
+		edgeIP    string
+		bindIface string
+	}{
+		{
+			name:      "ipv4 edge_ip and local bind",
+			network:   "tcp4",
+			listen:    "127.0.0.1:0",
+			edgeIP:    "127.0.0.1",
+			bindIface: "127.0.0.1",
+		},
+		{
+			name:      "ipv6 bare edge_ip and local bind",
+			network:   "tcp6",
+			listen:    "[::1]:0",
+			edgeIP:    "::1",
+			bindIface: "::1",
+		},
+		{
+			name:      "ipv6 bracketed edge_ip and local bind",
+			network:   "tcp6",
+			listen:    "[::1]:0",
+			edgeIP:    "[::1]",
+			bindIface: "[::1]",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen(tc.network, tc.listen)
+			if err != nil {
+				if tc.network == "tcp6" {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				t.Fatalf("listen %s: %v", tc.network, err)
+			}
+			defer ln.Close()
+
+			_, port, err := net.SplitHostPort(ln.Addr().String())
+			if err != nil {
+				t.Fatalf("SplitHostPort: %v", err)
+			}
+
+			gotHost := make(chan string, 1)
+			upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+			srv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotHost <- r.Host
+					c, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer c.Close()
+					_, _, _ = c.ReadMessage()
+				}),
+			}
+			go func() { _ = srv.Serve(ln) }()
+			defer srv.Close()
+
+			fakeDomainAddr := net.JoinHostPort("cdn-origin.invalid", port)
+			wsConn, err := WebSocketDialer(context.Background(), fakeDomainAddr, tc.edgeIP, tc.bindIface, "/channel", 2*time.Second, 30*time.Second, true, "secret", config.WS, 1, 0, 0)
+			if err != nil {
+				t.Fatalf("WebSocketDialer failed: %v", err)
+			}
+			defer wsConn.Close()
+
+			select {
+			case h := <-gotHost:
+				if h != fakeDomainAddr {
+					t.Fatalf("HTTP Host header = %q, want %q", h, fakeDomainAddr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for HTTP Host header")
+			}
+		})
+	}
+}
+
+func TestWebSocketDialer_RetryCancellation(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	conn, err := WebSocketDialer(ctx, closedAddr, "", "127.0.0.1", "/channel", 2*time.Second, 30*time.Second, true, "tok", config.WS, 3, 0, 0)
+	elapsed := time.Since(start)
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("retry cancellation took %v, expected < 500ms", elapsed)
 	}
 }

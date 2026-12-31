@@ -60,7 +60,10 @@ func resolveWebSocketDialAddr(addr, edgeIP string) (string, error) {
 		return "", fmt.Errorf("invalid address format, failed to parse: %w", err)
 	}
 
-	host := strings.Trim(edgeIP, "[]")
+	host := edgeIP
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
 	return net.JoinHostPort(host, port), nil
 }
 
@@ -137,8 +140,8 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindI
 		dialer = websocket.Dialer{
 			EnableCompression: true,
 			HandshakeTimeout:  45 * time.Second, // default handshake timeout
-			NetDial: func(_, _ string) (net.Conn, error) {
-				conn, err := TcpDialer(ctx, dialAddr, bindIface, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
+			NetDialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+				conn, err := TcpDialer(dialCtx, dialAddr, bindIface, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -157,8 +160,8 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindI
 			EnableCompression: true,
 			TLSClientConfig:   tlsConfig,        // Pass the insecure TLS config here
 			HandshakeTimeout:  45 * time.Second, // default handshake timeout
-			NetDial: func(_, _ string) (net.Conn, error) {
-				conn, err := TcpDialer(ctx, dialAddr, bindIface, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
+			NetDialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+				conn, err := TcpDialer(dialCtx, dialAddr, bindIface, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -168,7 +171,7 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindI
 	}
 
 	// Dial to the WebSocket server
-	tunnelWSConn, _, err := dialer.Dial(wsURL, headers)
+	tunnelWSConn, _, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		return nil, err
 	}

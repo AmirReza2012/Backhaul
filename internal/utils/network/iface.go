@@ -1,10 +1,13 @@
 package network
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // BindKind classifies a configured client iface value.
@@ -24,6 +27,7 @@ type BindTarget struct {
 	Kind      BindKind
 	Raw       string
 	IP        net.IP
+	Zone      string
 	LocalAddr string
 	Device    string
 }
@@ -41,12 +45,16 @@ func ParseBindTarget(iface string) BindTarget {
 		candidate = candidate[1 : len(candidate)-1]
 	}
 
-	if ip := net.ParseIP(candidate); ip != nil {
+	if addr, err := netip.ParseAddr(candidate); err == nil {
+		if addr.Is4In6() && addr.Zone() == "" {
+			addr = addr.Unmap()
+		}
 		return BindTarget{
 			Kind:      BindIP,
 			Raw:       iface,
-			IP:        ip,
-			LocalAddr: net.JoinHostPort(ip.String(), "0"),
+			IP:        net.IP(addr.AsSlice()),
+			Zone:      addr.Zone(),
+			LocalAddr: net.JoinHostPort(addr.String(), "0"),
 		}
 	}
 
@@ -72,7 +80,7 @@ func dialNetworkForBind(baseNetwork string, target BindTarget) string {
 
 // PrepareDialBinding returns the LocalAddr and optional Dialer.Control function
 // needed to bind an outbound connection to bindIface (empty, IP literal, or
-// device name) for the given network ("tcp"/"udp" family) and resolved remoteIP.
+// device name) for the given network ("tcp"/"udp" family) and optional remoteIP.
 func PrepareDialBinding(network string, remoteIP net.IP, bindIface string) (net.Addr, func(network, address string, c syscall.RawConn) error, error) {
 	target := ParseBindTarget(bindIface)
 	switch target.Kind {
@@ -88,6 +96,36 @@ func PrepareDialBinding(network string, remoteIP net.IP, bindIface string) (net.
 		return prepareDeviceBinding(network, remoteIP, target.Device)
 	default:
 		return nil, nil, fmt.Errorf("unknown bind target kind: %d", target.Kind)
+	}
+}
+
+// dialContextWithBinding dials remoteAddress on baseNetwork ("tcp" or "udp")
+// while applying bindIface. On Linux (and for BindNone/BindIP on all platforms),
+// remoteAddress is passed directly to net.Dialer.DialContext so DNS resolution
+// respects ctx/timeout and preserves Happy Eyeballs and multi-IP failover.
+func dialContextWithBinding(
+	ctx context.Context,
+	baseNetwork string,
+	remoteAddress string,
+	bindIface string,
+	timeout time.Duration,
+	buildDialer func(localAddr net.Addr, bindControl func(network, address string, c syscall.RawConn) error) *net.Dialer,
+) (net.Conn, error) {
+	target := ParseBindTarget(bindIface)
+	switch target.Kind {
+	case BindNone:
+		return buildDialer(nil, nil).DialContext(ctx, baseNetwork, remoteAddress)
+	case BindIP:
+		dialNetwork := dialNetworkForBind(baseNetwork, target)
+		localAddr, err := resolveLocalAddr(dialNetwork, target.LocalAddr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve local bind address %q: %w", target.LocalAddr, err)
+		}
+		return buildDialer(localAddr, nil).DialContext(ctx, dialNetwork, remoteAddress)
+	case BindDevice:
+		return dialDeviceContext(ctx, baseNetwork, remoteAddress, target.Device, timeout, buildDialer)
+	default:
+		return nil, fmt.Errorf("unknown bind target kind: %d", target.Kind)
 	}
 }
 
@@ -117,8 +155,10 @@ func selectInterfaceBindAddr(device string, flags net.Flags, addrs []net.Addr, r
 	wantIPv6 := remoteIP != nil && remoteIP.To4() == nil
 	allowLoopback := flags&net.FlagLoopback != 0 || (remoteIP != nil && remoteIP.IsLoopback())
 	wantLinkLocal := remoteIP != nil && remoteIP.IsLinkLocalUnicast()
+	wantPrivate := remoteIP != nil && remoteIP.IsPrivate()
 
 	var fallbackIPv4 net.IP
+	var fallbackIPv6 net.IP
 
 	for _, addr := range addrs {
 		var ip net.IP
@@ -148,6 +188,18 @@ func selectInterfaceBindAddr(device string, flags net.Flags, addrs []net.Addr, r
 			if wantLinkLocal {
 				continue
 			}
+			if ip.IsLoopback() {
+				if remoteIP != nil && remoteIP.IsLoopback() {
+					return net.JoinHostPort(ip.String(), "0"), nil
+				}
+				continue
+			}
+			if ip.IsPrivate() != wantPrivate {
+				if fallbackIPv6 == nil {
+					fallbackIPv6 = ip
+				}
+				continue
+			}
 			return net.JoinHostPort(ip.String(), "0"), nil
 		}
 
@@ -173,6 +225,9 @@ func selectInterfaceBindAddr(device string, flags net.Flags, addrs []net.Addr, r
 		return net.JoinHostPort(ip4.String(), "0"), nil
 	}
 
+	if wantIPv6 && fallbackIPv6 != nil {
+		return net.JoinHostPort(fallbackIPv6.String(), "0"), nil
+	}
 	if !wantIPv6 && fallbackIPv4 != nil {
 		return net.JoinHostPort(fallbackIPv4.String(), "0"), nil
 	}
