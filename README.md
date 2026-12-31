@@ -1,15 +1,28 @@
 # Backhaul
 
-Welcome to the **`Backhaul`** project! This project provides a high-performance reverse tunneling solution optimized for handling massive concurrent connections through NAT and firewalls. This README will guide you through setting up and configuring both server and client components, including details on different transport protocols.
+Welcome to the **`Backhaul`** project! This is a fork of [Musixal/Backhaul](https://github.com/Musixal/Backhaul), a high-performance reverse tunneling solution optimized for handling massive concurrent connections through NAT and firewalls.
+
+## Differences from Upstream (`Musixal/Backhaul`)
+
+This fork adds containerization, true device-level outbound binding, and multi-path failover/observability for `wsmux`/`wssmux`:
+
+* **Containerization & GHCR images**: Multi-arch (`linux/amd64`, `linux/arm64`) `Dockerfile` with native Go cross-compilation, `docker-compose.yml` (with hot-reload-safe directory mounts), and automated image builds published to `ghcr.io/amirreza2012/backhaul`.
+* **True outbound interface binding (`iface`)**: All client transports (`tcp`, `tcpmux`, `ws`, `wss`, `wsmux`, `wssmux`, `udp`) accept `iface` as either a Linux device name (bound per-dial via `SO_BINDTODEVICE`, fail-closed so packets never leak onto another interface and surviving WireGuard IP changes) or an IPv4/IPv6 literal (`LocalAddr`), plus IPv6 `edge_ip` support on WebSocket transports.
+* **Multi-path `wsmux` / `wssmux` (`[[client.paths]]`)**: A single client and server daemon can simultaneously use multiple outgoing interfaces, destination IPs (`edge_ip`), and SNIs (`remote_addr`) with priority tiers, weighted active-active load balancing within a tier, warm standby pools, automatic failover on hard disconnects or silent blackholes (`heartbeat_timeout`), saturation spillover (`spillover`), automatic failback, and server-coordinated idle session draining. Server listeners stay up across individual path disconnects (no server-wide restart).
+* **Multi-SNI TLS (`[[server.tls_certs]]`)**: A single `wssmux` server can serve distinct per-SNI certificates (exact match or `*.domain` wildcard) via `GetCertificate`, with optional default `tls_cert`/`tls_key` fallback.
+* **Per-path observability (`web_addr`, `/api/paths`, `/metrics`)**: Loopback-safe `web_addr` (for `wsmux`/`wssmux`) exposing per-path JSON status at `GET /api/paths` and Prometheus metrics (per-path up/down, active sessions/streams, EWMA heartbeat RTT, errors, active priority tier) at `GET /metrics`.
+
+> **Note (`wsmux` / `wssmux` compatibility):** `wsmux`/`wssmux` uses per-path control headers, timestamped heartbeat RTT frames, and a post-upgrade tunnel ready byte, so upgrade both server and client together when running `wsmux`/`wssmux`. Single-path TOML configs remain supported and automatically map to a `"default"` path.
 
 ---
 
 ## Table of Contents
 
-1. [Introduction](#introduction)
-2. [Features](#features)
-3. [Installation](#installation)
-4. [Usage](#usage)
+1. [Differences from Upstream](#differences-from-upstream-musixalbackhaul)
+2. [Introduction](#introduction)
+3. [Features](#features)
+4. [Installation](#installation)
+5. [Usage](#usage)
    - [Configuration Options](#configuration-options)
    - [Detailed Configuration](#detailed-configuration)
       - [TCP Configuration](#tcp-configuration)
@@ -19,12 +32,14 @@ Welcome to the **`Backhaul`** project! This project provides a high-performance 
       - [Secure WebSocket Configuration](#secure-websocket-configuration)
       - [WS Multiplexing Configuration](#ws-multiplexing-configuration)
       - [WSS Multiplexing Configuration](#wss-multiplexing-configuration)
-5. [Generating a Self-Signed TLS Certificate with OpenSSL](#generating-a-self-signed-tls-certificate-with-openssl)
-6. [Running backhaul as a service](#running-backhaul-as-a-service)
-7. [FAQ](#faq)
-8. [Benchmark](#benchmark)
-9. [License](#license)
-10. [Donation](#donation)
+   - [Multi-Path Observability (`/api/paths` & `/metrics`)](#multi-path-observability-apipaths--metrics)
+6. [Generating a Self-Signed TLS Certificate with OpenSSL](#generating-a-self-signed-tls-certificate-with-openssl)
+7. [Running with Docker](#running-with-docker)
+8. [Running backhaul as a service](#running-backhaul-as-a-service)
+9. [FAQ](#faq)
+10. [Benchmark](#benchmark)
+11. [License](#license)
+12. [Donation](#donation)
 
 ---
 
@@ -43,13 +58,16 @@ This project offers a robust reverse tunneling solution to overcome NAT and fire
 * **Traffic Sniffing**: Optional network traffic monitoring with logging support.
 * **Configurable Keepalive**: Adjustable keep-alive and heartbeat intervals for stable connections.
 * **TLS Encryption**: Secure connections via WSS with support for custom TLS certificates.
-* **Web Interface**: Real-time monitoring through a lightweight web interface.
+* **Outbound Interface Binding**: Pin client dials to a specific network device (`SO_BINDTODEVICE` on Linux) or local IPv4/IPv6 address via `iface`.
+* **Multi-Path Failover & Multi-SNI (`wsmux`/`wssmux`)**: Combine multiple interfaces, destination IPs, and SNIs in a single daemon with priority tiers, warm standby, saturation spillover, and per-SNI TLS certificates.
+* **Web Interface & Prometheus Metrics**: Real-time monitoring with `/api/paths` JSON status and `/metrics` Prometheus exposition on loopback-safe `web_addr` (`wsmux`/`wssmux`).
+* **Docker Support**: Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) and Docker Compose setup.
 * **Hot Reload Configuration**: Supports dynamic configuration reloading without server restarts.
 
 
 ## Installation
 
-1. **Download** the latest release from the [GitHub releases page](https://github.com/musixal/backhaul/releases).
+1. **Download** the latest release from the [GitHub releases page](https://github.com/AmirReza2012/Backhaul/releases).
 2. **Extract** the archive (adjust the `filename` if needed):  
 
    ```bash
@@ -58,15 +76,20 @@ This project offers a robust reverse tunneling solution to overcome NAT and fire
 3. **Run** the executable:  
 
    ```bash
-   ./backhaul
+   ./backhaul -c config.toml
    ```
-4. You can also build from source if preferred:  
+4. **Pull the Docker image** (see [Running with Docker](#running-with-docker)):
 
    ```bash
-   git clone https://github.com/musixal/backhaul.git
-   cd backhaul
-   go build
-   ./backhaul
+   docker pull ghcr.io/amirreza2012/backhaul:latest
+   ```
+5. Or **build from source**:  
+
+   ```bash
+   git clone https://github.com/AmirReza2012/Backhaul.git
+   cd Backhaul
+   go build -o backhaul .
+   ./backhaul -c config.toml
    ```
 
 ## Usage
@@ -84,28 +107,37 @@ To start using the solution, you'll need to configure both server and client com
     ```toml
     [server]# Local, IRAN
     bind_addr = "0.0.0.0:3080"    # Address and port for the server to listen on (mandatory).
-    transport = "tcp"             # Protocol to use ("tcp", "tcpmux", "ws", "wss", "wsmux", "wssmux". mandatory).
-    accept_udp = false             # Enable transferring UDP connections over TCP transport. (optional, default: false)
+    transport = "tcp"             # Protocol to use ("tcp", "tcpmux", "ws", "wss", "wsmux", "wssmux", "udp". mandatory).
+    accept_udp = false            # Enable transferring UDP connections over TCP transport. (optional, default: false)
     token = "your_token"          # Authentication token for secure communication (optional).
     keepalive_period = 75         # Interval in seconds to send keep-alive packets.(optional, default: 75s)
     nodelay = false               # Enable TCP_NODELAY (optional, default: false).
     channel_size = 2048           # Tunnel and Local channel size. Excess connections are discarded. (optional, default: 2048).
-    heartbeat = 40                # In seconds. Ping interval for tunnel stability. Min: 1s. (Optional, default: 40s)
-    mux_con = 8                   # Mux concurrency. Number of connections that can be multiplexed into a single stream (optional, default: 8).
-    mux_version = 1               # SMUX protocol version (1 or 2). Version 2 may have extra features. (optional)
+    heartbeat = 40                # In seconds. Ping interval for tunnel stability. Min: 1s. (optional, default: 40s)
+    # heartbeat_timeout = 85      # wsmux/wssmux: Per-path control read timeout in seconds; must be > heartbeat. (optional, default: max(2*heartbeat+5, 15))
+    # spillover = true            # wsmux/wssmux: Spill new streams to lower-priority tiers when the active tier is saturated while scaling up. (optional, default: true)
+    mux_con = 8                   # Mux concurrency. Number of concurrent streams per mux session (optional, default: 8).
+    mux_version = 1               # SMUX protocol version (1 or 2). Version 2 is recommended for wsmux/wssmux. (optional)
     mux_framesize = 32768         # 32 KB. The maximum size of a frame that can be sent over a connection. (optional)
     mux_recievebuffer = 4194304   # 4 MB. The maximum buffer size for incoming data per connection. (optional)
-    mux_streambuffer = 65536      # 256 KB. The maximum buffer size per individual stream within a connection. (optional)
+    mux_streambuffer = 65536      # 64 KB. The maximum buffer size per individual stream within a connection. (optional)
     sniffer = false               # Enable or disable network sniffing for monitoring data. (optional, default false)
-    web_port = 2060               # Port number for the web interface or monitoring interface. (optional, set to 0 to disable).
+    web_port = 2060               # Port number for the web/monitoring interface on all interfaces. (optional, set to 0 to disable).
+    # web_addr = "127.0.0.1:2060" # wsmux/wssmux only: Explicit monitoring bind address (takes precedence over web_port; safe for loopback-only /metrics & /api/paths).
     sniffer_log ="/root/log.json" # Filename used to store network traffic and usage data logs. (optional, default backhaul.json)
-    tls_cert = "/root/server.crt" # Path to the TLS certificate file for wss/wssmux. (mandatory).
-    tls_key = "/root/server.key"  # Path to the TLS private key file for wss/wssmux. (mandatory).
+    tls_cert = "/root/server.crt" # Default TLS certificate file for wss/wssmux. (mandatory unless [[server.tls_certs]] is set on wssmux).
+    tls_key = "/root/server.key"  # Default TLS private key file for wss/wssmux. (mandatory unless [[server.tls_certs]] is set on wssmux).
     log_level = "info"            # Log level ("panic", "fatal", "error", "warn", "info", "debug", "trace", optional, default: "info").
-    skip_optz = true              # Skip optimizations performed by Backhaul (default: false)
+    skip_optz = true              # Skip sysctl TCP tuning performed by Backhaul (default: false; recommended true in Docker or host-tuned systems)
     mss = 1360                    # TCP/TCPMux: Maximum Segment Size in bytes; controls max TCP payload size to avoid fragmentation. (default: system-defined)
     so_rcvbuf = 4194304           # TCP/TCPMux: Socket receive buffer size (bytes); larger buffer allows higher throughput on receive side. (default: system-defined)
     so_sndbuf = 1048576           # TCP/TCPMux: Socket send buffer size (bytes); controls send queue size to manage outgoing data flow. (default: system-defined)
+
+    # Optional per-SNI TLS certificates (wssmux only; exact hostname or "*.domain" wildcard).
+    # [[server.tls_certs]]
+    # sni = "cp.example.com"
+    # cert = "/etc/backhaul-certs/cp.example.com/server.crt"
+    # key = "/etc/backhaul-certs/cp.example.com/server.key"
 
 
 
@@ -132,9 +164,10 @@ To start using the solution, you'll need to configure both server and client com
    Create a configuration file named `config.toml` for the client:
    ```toml
    [client]  # Behind NAT, firewall-blocked
-   remote_addr = "0.0.0.0:3080"  # Server address and port (mandatory).
-   edge_ip = "188.114.96.0"      # Edge IP used for CDN connection, specifically for WebSocket-based transports.(Optional, default none)
-   transport = "tcp"             # Protocol to use ("tcp", "tcpmux", "ws", "wss", "wsmux", "wssmux". mandatory).
+   remote_addr = "0.0.0.0:3080"  # Server address and port (mandatory unless every [[client.paths]] entry sets its own remote_addr).
+   edge_ip = "188.114.96.0"      # Edge IP (IPv4 or IPv6) override for WebSocket-based transports, preserving remote_addr as SNI/Host. (optional, default none)
+   iface = ""                    # Outbound Linux device name (SO_BINDTODEVICE, e.g. "mlv-fra", "warp", "eth0") or local IPv4/IPv6 literal. (optional)
+   transport = "tcp"             # Protocol to use ("tcp", "tcpmux", "ws", "wss", "wsmux", "wssmux", "udp". mandatory).
    token = "your_token"          # Authentication token for secure communication (optional).
    connection_pool = 8           # Number of pre-established connections.(optional, default: 8).
    aggressive_pool = false       # Enables aggressive connection pool management.(optional, default: false).
@@ -142,18 +175,30 @@ To start using the solution, you'll need to configure both server and client com
    nodelay = false               # Use TCP_NODELAY (optional, default: false).
    retry_interval = 3            # Retry interval in seconds (optional, default: 3s).
    dial_timeout = 10             # Sets the max wait time for establishing a network connection. (optional, default: 10s)
-   mux_version = 1               # SMUX protocol version (1 or 2). Version 2 may have extra features. (optional)
+   mux_version = 1               # SMUX protocol version (1 or 2). Version 2 is recommended for wsmux/wssmux. (optional)
    mux_framesize = 32768         # 32 KB. The maximum size of a frame that can be sent over a connection. (optional)
    mux_recievebuffer = 4194304   # 4 MB. The maximum buffer size for incoming data per connection. (optional)
-   mux_streambuffer = 65536      # 256 KB. The maximum buffer size per individual stream within a connection. (optional)
+   mux_streambuffer = 65536      # 64 KB. The maximum buffer size per individual stream within a connection. (optional)
    sniffer = false               # Enable or disable network sniffing for monitoring data. (optional, default false)
-   web_port = 2060               # Port number for the web interface or monitoring interface. (optional, set to 0 to disable).
+   web_port = 2060               # Port number for the web/monitoring interface on all interfaces. (optional, set to 0 to disable).
+   # web_addr = "127.0.0.1:2060" # wsmux/wssmux only: Explicit monitoring bind address (takes precedence over web_port).
    sniffer_log ="/root/log.json" # Filename used to store network traffic and usage data logs. (optional, default backhaul.json)
    log_level = "info"            # Log level ("panic", "fatal", "error", "warn", "info", "debug", "trace", optional, default: "info").
-   skip_optz = true              # Skip optimizations performed by Backhaul (default: false)
+   skip_optz = true              # Skip sysctl TCP tuning performed by Backhaul (default: false; recommended true in Docker or host-tuned systems)
    mss = 1360                    # TCP/TCPMux: Maximum Segment Size in bytes; controls max TCP payload size to avoid fragmentation. (default: system-defined)
    so_rcvbuf = 1048576           # TCP/TCPMux: Socket receive buffer size (bytes); larger buffer allows higher throughput on receive side. (default: system-defined)
    so_sndbuf = 4194304           # TCP/TCPMux: Socket send buffer size (bytes); controls send queue size to manage outgoing data flow. (default: system-defined)
+
+   # Optional multi-path entries (wsmux/wssmux only; see WSS Multiplexing Configuration below):
+   # [[client.paths]]
+   # name = "primary"
+   # remote_addr = "example.com:443"
+   # edge_ip = "203.0.113.10"
+   # iface = "eth0"
+   # priority = 1
+   # weight = 1
+   # connection_pool = 4
+   # max_pool = 16
    ```
 
    To start the `client`:
@@ -187,6 +232,7 @@ To start using the solution, you'll need to configure both server and client com
    ```toml
    [client]
    remote_addr = "0.0.0.0:3080"
+   iface = ""                    # Optional: Linux interface name (SO_BINDTODEVICE) or local IPv4/IPv6
    transport = "tcp"
    token = "your_token" 
    connection_pool = 8
@@ -199,11 +245,12 @@ To start using the solution, you'll need to configure both server and client com
    web_port = 2060 
    sniffer_log = "/root/backhaul.json"
    log_level = "info"
-
    ```
 * **Details**:
 
    `remote_addr`: The IPv4, IPv6, or domain address of the server to which the client connects.
+
+   `iface`: Optional outbound binding. On Linux, passing an interface name (e.g., `"warp"`, `"mlv-fra"`, `"eth0"`) binds each socket via `SO_BINDTODEVICE` (fail-closed, unprivileged on Linux >= 5.7, and resilient to IP changes). Passing an IPv4 or IPv6 literal binds the socket's local source address.
 
    `token`: An authentication token used to securely validate and authenticate the connection between the client and server within the tunnel.
 
@@ -242,6 +289,7 @@ To start using the solution, you'll need to configure both server and client com
    ```toml
    [client]
    remote_addr = "0.0.0.0:3080"
+   iface = ""
    transport = "tcpmux"
    token = "your_token" 
    connection_pool = 8
@@ -287,6 +335,7 @@ To start using the solution, you'll need to configure both server and client com
    ```toml
    [client]
    remote_addr = "0.0.0.0:3080"
+   iface = ""
    transport = "udp"
    token = "your_token" 
    connection_pool = 8
@@ -323,7 +372,8 @@ To start using the solution, you'll need to configure both server and client com
    ```toml
    [client]
    remote_addr = "0.0.0.0:8080"
-   edge_ip = "" 
+   edge_ip = ""
+   iface = ""
    transport = "ws"
    token = "your_token" 
    connection_pool = 8
@@ -367,7 +417,8 @@ To start using the solution, you'll need to configure both server and client com
    ```toml
    [client]
    remote_addr = "0.0.0.0:8443"
-   edge_ip = "" 
+   edge_ip = ""
+   iface = ""
    transport = "wss"
    token = "your_token" 
    connection_pool = 8
@@ -394,94 +445,193 @@ To start using the solution, you'll need to configure both server and client com
    [server]
    bind_addr = "0.0.0.0:3080"
    transport = "wsmux"
-   token = "your_token" 
-   keepalive_period = 75
-   nodelay = true 
-   heartbeat = 40 
+   token = "your_token"
+   keepalive_period = 30
+   nodelay = true
+   heartbeat = 15
+   heartbeat_timeout = 35        # Must be > heartbeat; triggers fast failover on silent blackholes
+   spillover = true              # Spill to lower-priority tiers when primary tier is saturated
    channel_size = 2048
-   mux_con = 8
-   mux_version = 1
-   mux_framesize = 32768 
+   mux_con = 16
+   mux_version = 2
+   mux_framesize = 32768
    mux_recievebuffer = 4194304
-   mux_streambuffer = 65536 
-   sniffer = false 
-   web_port = 2060
+   mux_streambuffer = 1048576
+   sniffer = false
+   web_addr = "127.0.0.1:2061"   # Exposes /api/paths and /metrics on loopback
    sniffer_log = "/root/backhaul.json"
    log_level = "info"
-   ports = []
+   skip_optz = true
+   ports = [
+     "127.0.0.1:26273=127.0.0.1:20321"
+   ]
    ```
-* **Client**:
+* **Client** (single-path or multi-path via `[[client.paths]]`):
 
    ```toml
    [client]
-   remote_addr = "0.0.0.0:3080"
-   edge_ip = "" 
    transport = "wsmux"
-   token = "your_token" 
-   connection_pool = 8
-   aggressive_pool = false
-   keepalive_period = 75
+   token = "your_token"
+   keepalive_period = 30
    dial_timeout = 10
    nodelay = true
    retry_interval = 3
-   mux_version = 1
-   mux_framesize = 32768 
+   mux_version = 2
+   mux_framesize = 32768
    mux_recievebuffer = 4194304
-   mux_streambuffer = 65536 
-   sniffer = false 
-   web_port = 2060
+   mux_streambuffer = 1048576
+   sniffer = false
+   web_addr = "127.0.0.1:2062"
    sniffer_log = "/root/backhaul.json"
    log_level = "info"
+   skip_optz = true
+
+   [[client.paths]]
+   name = "primary-ip1"
+   remote_addr = "example.com:3080"
+   edge_ip = "203.0.113.10"
+   iface = "eth0"
+   priority = 1
+   weight = 1
+   connection_pool = 4
+   max_pool = 16
+
+   [[client.paths]]
+   name = "standby-ip2"
+   remote_addr = "example.com:3080"
+   edge_ip = "203.0.113.11"
+   iface = "eth0"
+   priority = 2                  # Warm standby destination IP
+   weight = 1
+   connection_pool = 1
+   max_pool = 16
    ```
 
 #### WSS Multiplexing Configuration
-* **Server**:
+
+`wssmux` supports merging multiple interfaces, destination IPs (IPv4 and IPv6), and SNIs into a single client/server pair with per-SNI TLS certificates and priority-tiered failover:
+
+* **Server** (multi-SNI with optional default fallback cert):
 
    ```toml
    [server]
-   bind_addr = "0.0.0.0:443"
+   bind_addr = "127.0.0.1:20533"
    transport = "wssmux"
-   token = "your_token" 
-   keepalive_period = 75
-   nodelay = true 
-   heartbeat = 40 
-   channel_size = 2048
-   mux_con = 8
-   mux_version = 1
-   mux_framesize = 32768 
+   token = "your_token"
+   keepalive_period = 30
+   nodelay = true
+   heartbeat = 15
+   heartbeat_timeout = 35        # Must be > heartbeat
+   spillover = true              # Spill over to lower-priority tier when active tier hits mux_con
+   channel_size = 8192
+   mux_con = 16
+   mux_version = 2
+   mux_framesize = 32768
    mux_recievebuffer = 4194304
-   mux_streambuffer = 65536 
-   tls_cert = "/root/server.crt"      
-   tls_key = "/root/server.key"
-   sniffer = false 
-   web_port = 2060
+   mux_streambuffer = 1048576
+   # Optional default certificate if ClientHello SNI does not match [[server.tls_certs]]:
+   # tls_cert = "/etc/backhaul-certs/default/server.crt"
+   # tls_key = "/etc/backhaul-certs/default/server.key"
+   sniffer = false
+   web_addr = "127.0.0.1:2061"
    sniffer_log = "/root/backhaul.json"
    log_level = "info"
-   ports = []
+   skip_optz = true
+   ports = [
+     "127.0.0.1:26273=127.0.0.1:20321"
+   ]
+
+   # Per-SNI certificates (exact hostname or "*.example.com" wildcard).
+   [[server.tls_certs]]
+   sni = "cp.example.com"
+   cert = "/etc/backhaul-certs/cp.example.com/server.crt"
+   key = "/etc/backhaul-certs/cp.example.com/server.key"
+
+   [[server.tls_certs]]
+   sni = "mail.example.com"
+   cert = "/etc/backhaul-certs/mail.example.com/server.crt"
+   key = "/etc/backhaul-certs/mail.example.com/server.key"
    ```
-* **Client**:
+* **Client** (multiple interfaces × multiple destination IPs + SNI diversity + warm standby):
 
    ```toml
    [client]
-   remote_addr = "0.0.0.0:443"
-   edge_ip = "" 
    transport = "wssmux"
-   token = "your_token" 
-   keepalive_period = 75
+   token = "your_token"
+   keepalive_period = 30
    dial_timeout = 10
    nodelay = true
    retry_interval = 3
-   connection_pool = 8
-   aggressive_pool = false
-   mux_version = 1
-   mux_framesize = 32768 
+   mux_version = 2
+   mux_framesize = 32768
    mux_recievebuffer = 4194304
-   mux_streambuffer = 65536  
-   sniffer = false 
-   web_port = 2060
+   mux_streambuffer = 1048576
+   sniffer = false
+   web_addr = "127.0.0.1:2062"
    sniffer_log = "/root/backhaul.json"
    log_level = "info"
+   skip_optz = true
+
+   # Tier 1 (active-active across two interfaces to primary destination IP)
+   [[client.paths]]
+   name = "mlv-ip1"
+   remote_addr = "cp.example.com:443"
+   edge_ip = "203.0.113.10"
+   iface = "mlv-fra"
+   priority = 1
+   weight = 1
+   connection_pool = 4
+   max_pool = 16
+
+   [[client.paths]]
+   name = "direct-ip1"
+   remote_addr = "mail.example.com:443"
+   edge_ip = "203.0.113.10"
+   iface = "eth0"
+   priority = 1
+   weight = 1
+   connection_pool = 4
+   max_pool = 16
+
+   # Tier 2 (warm standby to secondary destination IPv4 / IPv6; scales up automatically on failover)
+   [[client.paths]]
+   name = "mlv-ip2"
+   remote_addr = "cp.example.com:443"
+   edge_ip = "203.0.113.11"
+   iface = "mlv-fra"
+   priority = 2
+   weight = 1
+   connection_pool = 1
+   max_pool = 16
+
+   [[client.paths]]
+   name = "mlv-ipv6"
+   remote_addr = "cp.example.com:443"
+   edge_ip = "2001:db8::10"
+   iface = "mlv-fra"
+   priority = 2
+   weight = 1
+   connection_pool = 1
+   max_pool = 16
    ```
+
+* **How `[[client.paths]]` scheduling works:**
+  * **Priority tiers:** Lower `priority` numbers are preferred first (`1` = primary, `2` = warm standby, etc.). Equal-priority healthy paths share traffic active-active using weighted least-loaded selection (`weight`).
+  * **Warm standby & failback:** Standby paths maintain `connection_pool` pre-connected sessions so failover on hard disconnect or `heartbeat_timeout` is immediate. Under load, the server signals `SG_Chan` to scale the path up to `max_pool`. Once higher-priority paths recover, new streams move back immediately and the server drains surplus idle sessions back down to `connection_pool` without dropping active streams.
+  * **Saturation spillover:** When `spillover = true` (default) and every session in Tier 1 reaches `mux_con`, new streams immediately spill over to Tier 2 while Tier 1 scales up. Set `spillover = false` to strictly reserve lower tiers for Tier 1 outages.
+
+### Multi-Path Observability (`/api/paths` & `/metrics`)
+
+When `web_addr` (or `web_port`) is configured on `wsmux`/`wssmux`, both server and client expose:
+
+* **`GET /api/paths`** — JSON report containing `role`, `active_priority_tier`, and per-path health, active sessions/streams, heartbeat age, EWMA/last RTT (server), and error counters.
+* **`GET /metrics`** — Prometheus text exposition (`0.0.4`), ready to scrape with Prometheus or `vmagent`:
+  * `backhaul_active_priority_tier{role}` (`0` if all paths are down; alert on `> 1` for failover)
+  * `backhaul_path_up{role,path,priority}` (`1`/`0`) and `backhaul_path_control_up{role,path,priority}`
+  * `backhaul_path_sessions{role,path,priority}`, `backhaul_path_streams{role,path,priority}`, `backhaul_path_max_streams{role,path,priority}`
+  * `backhaul_path_rtt_ms{role,path,priority}` (EWMA) and `backhaul_path_last_rtt_ms{role,path,priority}`
+  * `backhaul_path_last_heartbeat_age_ms{role,path,priority}`
+  * `backhaul_path_streams_total{role,path,priority}` and `backhaul_path_errors_total{role,path,priority,type}` (`dial`, `open`, `heartbeat`)
 
 
 
@@ -533,6 +683,25 @@ This will generate a certificate named `server.crt`, valid for 365 days.
 * `server.key`: Your private key.
 * `server.csr`: The certificate signing request (used to generate the certificate).
 * `server.crt`: Your self-signed TLS certificate.
+
+## Running with Docker
+
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/amirreza2012/backhaul`, or you can build locally with the included [Dockerfile](./Dockerfile) and [docker-compose.yml](./docker-compose.yml).
+
+1. Place your configs in `./config/server.toml` or `./config/client.toml` (and TLS certificates in `./certs/` for `wss`/`wssmux`), with `skip_optz = true` set in the TOML file (in non-privileged Docker containers `/proc/sys` is read-only; apply TCP sysctl tuning on the host instead).
+2. Start the server or client profile:
+
+   ```bash
+   # Server
+   docker compose --profile server up -d
+
+   # Client
+   docker compose --profile client up -d
+   ```
+
+Notes:
+* `docker-compose.yml` mounts the `./config` directory (`/etc/backhaul:ro`) rather than a single file so Backhaul's hot-reload survives atomic edits on the host.
+* With `network_mode: host`, client `iface` device binding (`SO_BINDTODEVICE`) works unprivileged on Linux >= 5.7 (on older kernels < 5.7, add `cap_add: [NET_RAW]`).
 
 ## Running backhaul as a service
 
