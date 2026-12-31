@@ -1,6 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.23-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 
@@ -9,7 +12,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /backhaul .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -o /backhaul .
 
 # ---
 
@@ -22,4 +25,5 @@ COPY --from=builder /backhaul /usr/local/bin/backhaul
 
 VOLUME ["/etc/backhaul"]
 
-ENTRYPOINT ["backhaul", "-c", "/etc/backhaul/config.toml"]
+ENTRYPOINT ["backhaul"]
+CMD ["-c", "/etc/backhaul/config.toml"]

@@ -8,13 +8,14 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/musix/backhaul/config"
 )
 
-func WebSocketDialer(ctx context.Context, addr string, edgeIP string, bindAddr string, path string, timeout time.Duration, keepalive time.Duration, nodelay bool, token string, mode config.TransportType, retry int, SO_RCVBUF int, SO_SNDBUF int) (*websocket.Conn, error) {
+func WebSocketDialer(ctx context.Context, addr string, edgeIP string, bindIface string, path string, timeout time.Duration, keepalive time.Duration, nodelay bool, token string, mode config.TransportType, retry int, SO_RCVBUF int, SO_SNDBUF int) (*websocket.Conn, error) {
 	var tunnelWSConn *websocket.Conn
 	var err error
 
@@ -23,7 +24,7 @@ func WebSocketDialer(ctx context.Context, addr string, edgeIP string, bindAddr s
 
 	for i := 0; i < retries; i++ {
 		// Attempt to dial the WebSocket
-		tunnelWSConn, err = attemptDialWebSocket(ctx, addr, edgeIP, bindAddr, path, timeout, keepalive, nodelay, token, mode, SO_RCVBUF, SO_SNDBUF)
+		tunnelWSConn, err = attemptDialWebSocket(ctx, addr, edgeIP, bindIface, path, timeout, keepalive, nodelay, token, mode, SO_RCVBUF, SO_SNDBUF)
 		if err == nil {
 			// If successful, return the connection
 			return tunnelWSConn, nil
@@ -34,15 +35,36 @@ func WebSocketDialer(ctx context.Context, addr string, edgeIP string, bindAddr s
 			break
 		}
 
-		// Log the retry attempt and wait before retrying
-		time.Sleep(backoff)
+		// Wait before retrying unless cancelled
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 		backoff *= 2 // Exponential backoff (double the wait time after each failure)
 	}
 
 	return nil, err
 }
 
-func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindAddr string, path string, timeout time.Duration, keepalive time.Duration, nodelay bool, token string, mode config.TransportType, SO_RCVBUF int, SO_SNDBUF int) (*websocket.Conn, error) {
+func resolveWebSocketDialAddr(addr, edgeIP string) (string, error) {
+	edgeIP = strings.TrimSpace(edgeIP)
+	if edgeIP == "" {
+		return addr, nil
+	}
+
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid address format, failed to parse: %w", err)
+	}
+
+	host := strings.Trim(edgeIP, "[]")
+	return net.JoinHostPort(host, port), nil
+}
+
+func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindIface string, path string, timeout time.Duration, keepalive time.Duration, nodelay bool, token string, mode config.TransportType, SO_RCVBUF int, SO_SNDBUF int) (*websocket.Conn, error) {
 	// Generate a random X-user-id
 	randomUserID := rand.Int31() // Generate a random int64 number
 
@@ -98,15 +120,9 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindA
 	dialer := websocket.Dialer{}
 
 	// Handle edgeIP assignment
-	if edgeIP != "" {
-		_, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid address format, failed to parse: %w", err)
-		}
-
-		edgeIP = fmt.Sprintf("%s:%s", edgeIP, port)
-	} else {
-		edgeIP = addr
+	dialAddr, err := resolveWebSocketDialAddr(addr, edgeIP)
+	if err != nil {
+		return nil, err
 	}
 
 	// path generation
@@ -121,8 +137,8 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindA
 		dialer = websocket.Dialer{
 			EnableCompression: true,
 			HandshakeTimeout:  45 * time.Second, // default handshake timeout
-			NetDial: func(_, addr string) (net.Conn, error) {
-				conn, err := TcpDialer(ctx, edgeIP, bindAddr, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
+			NetDial: func(_, _ string) (net.Conn, error) {
+				conn, err := TcpDialer(ctx, dialAddr, bindIface, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -141,8 +157,8 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindA
 			EnableCompression: true,
 			TLSClientConfig:   tlsConfig,        // Pass the insecure TLS config here
 			HandshakeTimeout:  45 * time.Second, // default handshake timeout
-			NetDial: func(_, addr string) (net.Conn, error) {
-				conn, err := TcpDialer(ctx, edgeIP, bindAddr, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
+			NetDial: func(_, _ string) (net.Conn, error) {
+				conn, err := TcpDialer(ctx, dialAddr, bindIface, timeout, keepalive, nodelay, 1, SO_RCVBUF, SO_SNDBUF, 0)
 				if err != nil {
 					return nil, err
 				}

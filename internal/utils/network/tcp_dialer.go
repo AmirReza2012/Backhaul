@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TcpDialer(ctx context.Context, remoteAddress string, localSrc string, timeout time.Duration, keepAlive time.Duration, nodelay bool, retry int, SO_RCVBUF int, SO_SNDBUF, mss int) (*net.TCPConn, error) {
+func TcpDialer(ctx context.Context, remoteAddress string, bindIface string, timeout time.Duration, keepAlive time.Duration, nodelay bool, retry int, SO_RCVBUF int, SO_SNDBUF, mss int) (*net.TCPConn, error) {
 	var tcpConn *net.TCPConn
 	var err error
 
@@ -17,7 +17,7 @@ func TcpDialer(ctx context.Context, remoteAddress string, localSrc string, timeo
 
 	for i := 0; i < retries; i++ {
 		// Attempt to establish a TCP connection
-		tcpConn, err = attemptTcpDialer(ctx, remoteAddress, localSrc, timeout, keepAlive, nodelay, SO_RCVBUF, SO_SNDBUF, mss)
+		tcpConn, err = attemptTcpDialer(ctx, remoteAddress, bindIface, timeout, keepAlive, nodelay, SO_RCVBUF, SO_SNDBUF, mss)
 		if err == nil {
 			// Connection successful
 			return tcpConn, nil
@@ -28,19 +28,24 @@ func TcpDialer(ctx context.Context, remoteAddress string, localSrc string, timeo
 			break
 		}
 
-		// Log retry attempt and wait before retrying
-		time.Sleep(backoff)
+		// Wait before retrying unless cancelled
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 		backoff *= 2 // Exponential backoff (double the wait time after each failure)
 	}
 
 	return nil, err
 }
 
-// func attemptTcpDialer(ctx context.Context, address string, timeout time.Duration, keepAlive time.Duration, nodelay bool, SO_RCVBUF int, SO_SNDBUF int) (*net.TCPConn, error) {
 func attemptTcpDialer(
 	ctx context.Context,
 	remoteAddress string,
-	localSrc string,
+	bindIface string,
 	timeout time.Duration,
 	keepAlive time.Duration,
 	nodelay bool,
@@ -49,66 +54,73 @@ func attemptTcpDialer(
 	mss int,
 ) (*net.TCPConn, error) {
 
-	//Resolve the address to a TCP address
-	tcpAddr, err := net.ResolveTCPAddr("tcp", remoteAddress)
+	dialNetwork := dialNetworkForBind("tcp", ParseBindTarget(bindIface))
+
+	// Resolve the address to a TCP address
+	tcpAddr, err := net.ResolveTCPAddr(dialNetwork, remoteAddress)
 	if err != nil {
-		return nil, fmt.Errorf("DNS resolution: %v", err)
+		return nil, fmt.Errorf("DNS resolution: %w", err)
 	}
 
-	var localTCPAddr *net.TCPAddr
-	if localSrc != "" {
-		localTCPAddr, err = net.ResolveTCPAddr("tcp", localSrc)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve local address: %v", err)
-		}
+	localAddr, bindControl, err := PrepareDialBinding(dialNetwork, tcpAddr.IP, bindIface)
+	if err != nil {
+		return nil, err
 	}
 
 	// Options
 	dialer := &net.Dialer{
 		Control: func(network, address string, s syscall.RawConn) error {
-			err := ReusePortControl(network, address, s)
-			if err != nil {
+			if err := ReusePortControl(network, address, s); err != nil {
 				return err
 			}
 
-			if SO_RCVBUF > 0 {
-				err = s.Control(func(fd uintptr) {
-					if err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, SO_RCVBUF); err != nil {
-						err = fmt.Errorf("failed to set SO_RCVBUF: %v", err)
+			if bindControl != nil {
+				if err := bindControl(network, address, s); err != nil {
+					return err
+				}
+			}
+
+			if SO_RCVBUF > 0 || SO_SNDBUF > 0 || mss > 0 {
+				var sockErr error
+				if err := s.Control(func(fd uintptr) {
+					if SO_RCVBUF > 0 {
+						if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, SO_RCVBUF); err != nil {
+							sockErr = fmt.Errorf("failed to set SO_RCVBUF: %w", err)
+							return
+						}
 					}
-				})
-			}
-			if err != nil {
-				return err
-			}
 
-			if SO_SNDBUF > 0 {
-				err = s.Control(func(fd uintptr) {
-					if err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, SO_SNDBUF); err != nil {
-						err = fmt.Errorf("failed to set SO_SNDBUF: %v", err)
+					if SO_SNDBUF > 0 {
+						if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, SO_SNDBUF); err != nil {
+							sockErr = fmt.Errorf("failed to set SO_SNDBUF: %w", err)
+							return
+						}
 					}
-				})
-			}
 
-			// Set MSS (Maximum Segment Size)
-			if mss > 0 {
-				err = s.Control(func(fd uintptr) {
-					if err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, mss); err != nil {
-						err = fmt.Errorf("failed to set MSS: %v", err)
+					// Set MSS (Maximum Segment Size)
+					if mss > 0 {
+						if err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_MAXSEG, mss); err != nil {
+							sockErr = fmt.Errorf("failed to set MSS: %w", err)
+							return
+						}
 					}
-				})
+				}); err != nil {
+					return err
+				}
+				if sockErr != nil {
+					return sockErr
+				}
 			}
 
-			return err
-
+			return nil
 		},
 		Timeout:         timeout, // Set the connection timeout
 		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Interval: keepAlive, Count: 9, Idle: 0},
-		LocalAddr:       localTCPAddr,
+		LocalAddr:       localAddr,
 	}
 
 	// Dial the TCP connection with a timeout
-	conn, err := dialer.DialContext(ctx, "tcp", tcpAddr.String())
+	conn, err := dialer.DialContext(ctx, dialNetwork, tcpAddr.String())
 	if err != nil {
 		return nil, err
 	}

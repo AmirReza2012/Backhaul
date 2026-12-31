@@ -38,7 +38,7 @@ type UdpConfig struct {
 	WebPort        int
 	Sniffer        bool
 	AggressivePool bool
-	BindAddr       string
+	BindIface      string
 }
 
 func NewUDPClient(parentCtx context.Context, config *UdpConfig, logger *logrus.Logger) *UdpTransport {
@@ -123,7 +123,7 @@ func (c *UdpTransport) channelDialer() {
 		case <-c.ctx.Done():
 			return
 		default:
-			tunnelTCPConn, err := network.TcpDialer(c.ctx, c.config.RemoteAddr, c.config.BindAddr, c.config.DialTimeOut, 30, true, 3, 0, 0, 0)
+			tunnelTCPConn, err := network.TcpDialer(c.ctx, c.config.RemoteAddr, c.config.BindIface, c.config.DialTimeOut, 30, true, 3, 0, 0, 0)
 			if err != nil {
 				c.logger.Errorf("channel dialer: %v", err)
 				time.Sleep(c.config.RetryInterval)
@@ -317,22 +317,7 @@ func (c *UdpTransport) channelHandler() {
 func (c *UdpTransport) tunnelDialer() {
 	c.logger.Debugf("initiating new connection to tunnel server at %s", c.config.RemoteAddr)
 
-	remoteAddr, err := net.ResolveUDPAddr("udp", c.config.RemoteAddr)
-	if err != nil {
-		c.logger.Error("failed to resolve tunnel address:", err)
-		return
-	}
-
-	var localUDPAddr *net.UDPAddr
-	if c.config.BindAddr != "" {
-		localUDPAddr, err = net.ResolveUDPAddr("udp", c.config.BindAddr)
-		if err != nil {
-			c.logger.Error("failed to resolve bind address:", err)
-			return
-		}
-	}
-
-	tunConn, err := net.DialUDP("udp", localUDPAddr, remoteAddr)
+	tunConn, err := network.UdpDialer(c.ctx, c.config.RemoteAddr, c.config.BindIface, c.config.DialTimeOut)
 	if err != nil {
 		c.logger.Error("failed to connect to server:", err)
 		return
