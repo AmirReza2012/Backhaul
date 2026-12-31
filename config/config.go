@@ -116,8 +116,14 @@ func (c *ServerConfig) Validate() error {
 	if c.HeartbeatTimeout < 0 {
 		return fmt.Errorf("heartbeat_timeout must be >= 0 (got %d)", c.HeartbeatTimeout)
 	}
-	if c.HeartbeatTimeout > 0 && c.Heartbeat > 0 && c.HeartbeatTimeout <= c.Heartbeat {
-		return fmt.Errorf("heartbeat_timeout (%ds) must be greater than heartbeat (%ds)", c.HeartbeatTimeout, c.Heartbeat)
+	if c.HeartbeatTimeout > 0 {
+		hb := c.Heartbeat
+		if hb < 1 {
+			hb = 40
+		}
+		if c.HeartbeatTimeout <= hb {
+			return fmt.Errorf("heartbeat_timeout (%ds) must be greater than heartbeat (%ds)", c.HeartbeatTimeout, hb)
+		}
 	}
 	if len(c.TLSCerts) > 0 && c.Transport != WSSMUX {
 		return fmt.Errorf("[[server.tls_certs]] is only supported for wssmux transport (got %q)", c.Transport)

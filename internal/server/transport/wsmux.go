@@ -370,7 +370,9 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 	// then mark scheduler closed and force-close all active connections/sessions.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+	}
 	s.scheduler.closeAll()
 	s.drainLocalChannel()
 }
@@ -524,6 +526,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 			markWriteErr(err)
 			s.logger.Warnf("path %q: failed to send initial heartbeat: %v", state.name, err)
 		}
+		pathCancel()
 		utils.ForceClose(conn.NetConn(), conn)
 		<-readerDone
 		return
@@ -550,6 +553,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 					markWriteErr(err)
 					s.logger.Warnf("path %q: failed to request new tunnel session: %v", state.name, err)
 				}
+				pathCancel()
 				utils.ForceClose(conn.NetConn(), conn)
 				<-readerDone
 				return
@@ -561,6 +565,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 					markWriteErr(err)
 					s.logger.Warnf("path %q: failed to send heartbeat: %v", state.name, err)
 				}
+				pathCancel()
 				utils.ForceClose(conn.NetConn(), conn)
 				<-readerDone
 				return

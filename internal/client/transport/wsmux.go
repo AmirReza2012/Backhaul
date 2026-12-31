@@ -515,6 +515,7 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 	writeCh := make(chan []byte, 64)
 	readerDone := make(chan struct{})
 	var timedOut atomic.Bool
+	var closing atomic.Bool
 
 	go func() {
 		defer close(readerDone)
@@ -524,7 +525,7 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 			}
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
-				if w.parent.ctx.Err() == nil {
+				if !closing.Load() && w.parent.ctx.Err() == nil {
 					var ne net.Error
 					if errors.As(err, &ne) && ne.Timeout() {
 						timedOut.Store(true)
@@ -593,6 +594,7 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 	for {
 		select {
 		case <-w.parent.ctx.Done():
+			closing.Store(true)
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			_ = conn.WriteMessage(websocket.BinaryMessage, []byte{utils.SG_Closed})
 			utils.ForceClose(conn.NetConn(), conn)
@@ -600,6 +602,7 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 			return false
 
 		case <-readerDone:
+			closing.Store(true)
 			utils.ForceClose(conn.NetConn(), conn)
 			return timedOut.Load()
 
@@ -614,6 +617,7 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 					w.heartbeatErrors.Add(1)
 					w.parent.logger.Warnf("path %q: control channel write failed: %v", w.path.Name, err)
 				}
+				closing.Store(true)
 				utils.ForceClose(conn.NetConn(), conn)
 				<-readerDone
 				return timedOut.Load()

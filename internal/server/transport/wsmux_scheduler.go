@@ -286,7 +286,7 @@ func (sc *pathScheduler) addSession(
 		utils.ForceClose(rawConn, sess)
 		return nil
 	}
-	if epoch > 0 && p.epoch > 0 && epoch < p.epoch {
+	if clientID != "" && p.clientID == clientID && epoch > 0 && p.epoch > 0 && epoch < p.epoch {
 		sc.mu.Unlock()
 		utils.ForceClose(rawConn, sess)
 		return nil
@@ -573,6 +573,7 @@ func (sc *pathScheduler) acquireSession(spillover bool, excludePaths map[string]
 			sc.rrCounter++
 
 			chosen.bestSession.activeStreams.Add(1)
+			chosen.bestSession.lastIdleNs.Store(now.UnixNano())
 			newActive := chosen.activeStreams + 1
 			if newActive >= chosen.maxStreams || newActive*4 >= chosen.maxStreams*3 {
 				sc.maybeQueueScaleLocked(chosen.path, now, &scaleTargets)

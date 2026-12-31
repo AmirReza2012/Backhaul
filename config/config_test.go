@@ -195,6 +195,9 @@ func TestServerAndClientValidation(t *testing.T) {
 	if err := (&ServerConfig{Transport: WSSMUX, Heartbeat: 40, HeartbeatTimeout: 15}).Validate(); err == nil {
 		t.Fatalf("expected error when heartbeat_timeout < heartbeat")
 	}
+	if err := (&ServerConfig{Transport: WSSMUX, Heartbeat: 0, HeartbeatTimeout: 15}).Validate(); err == nil {
+		t.Fatalf("expected error when heartbeat omitted (default 40s) and heartbeat_timeout=15s")
+	}
 	if err := (&ServerConfig{Transport: WSSMUX, Heartbeat: 15, HeartbeatTimeout: 35}).Validate(); err != nil {
 		t.Fatalf("unexpected error for valid heartbeat_timeout: %v", err)
 	}
