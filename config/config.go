@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -110,6 +111,23 @@ func (c *ServerConfig) EffectiveHeartbeatTimeout() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+// Validate checks multi-path, multi-SNI, heartbeat, and web_addr invariants.
+func (c *ServerConfig) Validate() error {
+	if c.HeartbeatTimeout < 0 {
+		return fmt.Errorf("heartbeat_timeout must be >= 0 (got %d)", c.HeartbeatTimeout)
+	}
+	if c.HeartbeatTimeout > 0 && c.Heartbeat > 0 && c.HeartbeatTimeout <= c.Heartbeat {
+		return fmt.Errorf("heartbeat_timeout (%ds) must be greater than heartbeat (%ds)", c.HeartbeatTimeout, c.Heartbeat)
+	}
+	if len(c.TLSCerts) > 0 && c.Transport != WSSMUX {
+		return fmt.Errorf("[[server.tls_certs]] is only supported for wssmux transport (got %q)", c.Transport)
+	}
+	if strings.TrimSpace(c.WebAddr) != "" && c.Transport != WSMUX && c.Transport != WSSMUX {
+		return fmt.Errorf("server web_addr is only supported for wsmux and wssmux transports (got %q)", c.Transport)
+	}
+	return nil
+}
+
 // ClientConfig represents the configuration for the client.
 type ClientConfig struct {
 	RemoteAddr       string             `toml:"remote_addr"`
@@ -163,6 +181,22 @@ func defaultMaxPool(pool int) int {
 	return maxPool
 }
 
+// Validate checks client multi-path and web_addr invariants.
+func (c *ClientConfig) Validate() error {
+	if len(c.Paths) > 0 && c.Transport != WSMUX && c.Transport != WSSMUX {
+		return fmt.Errorf("[[client.paths]] is only supported for wsmux and wssmux transports (got %q)", c.Transport)
+	}
+	if strings.TrimSpace(c.WebAddr) != "" && c.Transport != WSMUX && c.Transport != WSSMUX {
+		return fmt.Errorf("client web_addr is only supported for wsmux and wssmux transports (got %q)", c.Transport)
+	}
+	if c.Transport == WSMUX || c.Transport == WSSMUX {
+		if _, err := c.EffectivePaths(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // EffectivePaths returns the normalized list of outbound paths for the client.
 // When [[client.paths]] is omitted, a single "default" path is synthesized from
 // the top-level remote_addr, edge_ip, iface, and connection_pool fields.
@@ -176,6 +210,9 @@ func (c *ClientConfig) EffectivePaths() ([]ClientPathConfig, error) {
 		remoteAddr := strings.TrimSpace(c.RemoteAddr)
 		if remoteAddr == "" {
 			return nil, fmt.Errorf("client requires remote_addr or at least one [[client.paths]] entry")
+		}
+		if _, _, err := net.SplitHostPort(remoteAddr); err != nil {
+			return nil, fmt.Errorf("invalid remote_addr %q: %w", remoteAddr, err)
 		}
 		return []ClientPathConfig{
 			{
@@ -218,16 +255,31 @@ func (c *ClientConfig) EffectivePaths() ([]ClientPathConfig, error) {
 		if p.RemoteAddr == "" {
 			return nil, fmt.Errorf("client path %q requires remote_addr", p.Name)
 		}
-		if p.Priority <= 0 {
+		if _, _, err := net.SplitHostPort(p.RemoteAddr); err != nil {
+			return nil, fmt.Errorf("client path %q has invalid remote_addr %q: %w", p.Name, p.RemoteAddr, err)
+		}
+		if p.Priority < 0 {
+			return nil, fmt.Errorf("client path %q priority must be >= 0 (got %d)", p.Name, p.Priority)
+		}
+		if p.Priority == 0 {
 			p.Priority = 1
 		}
-		if p.Weight <= 0 {
+		if p.Weight < 0 {
+			return nil, fmt.Errorf("client path %q weight must be >= 0 (got %d)", p.Name, p.Weight)
+		}
+		if p.Weight == 0 {
 			p.Weight = 1
 		}
-		if p.ConnectionPool <= 0 {
+		if p.ConnectionPool < 0 {
+			return nil, fmt.Errorf("client path %q connection_pool must be >= 0 (got %d)", p.Name, p.ConnectionPool)
+		}
+		if p.ConnectionPool == 0 {
 			p.ConnectionPool = basePool
 		}
-		if p.MaxPool <= 0 {
+		if p.MaxPool < 0 {
+			return nil, fmt.Errorf("client path %q max_pool must be >= 0 (got %d)", p.Name, p.MaxPool)
+		}
+		if p.MaxPool == 0 {
 			p.MaxPool = defaultMaxPool(p.ConnectionPool)
 		} else if p.MaxPool < p.ConnectionPool {
 			p.MaxPool = p.ConnectionPool

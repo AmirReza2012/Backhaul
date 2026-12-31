@@ -35,12 +35,14 @@ func Run(configPath string, ctx context.Context) {
 		logger.Fatalf("neither server nor client configuration is properly set.")
 	}
 
-	if configType == "client" && len(cfg.Client.Paths) > 0 {
-		if cfg.Client.Transport != config.WSMUX && cfg.Client.Transport != config.WSSMUX {
-			logger.Fatalf("[[client.paths]] is only supported for wsmux and wssmux transports (got %q)", cfg.Client.Transport)
+	if configType == "server" {
+		if err := cfg.Server.Validate(); err != nil {
+			logger.Fatalf("invalid server configuration: %v", err)
 		}
-		if _, err := cfg.Client.EffectivePaths(); err != nil {
-			logger.Fatalf("invalid client paths configuration: %v", err)
+	}
+	if configType == "client" {
+		if err := cfg.Client.Validate(); err != nil {
+			logger.Fatalf("invalid client configuration: %v", err)
 		}
 	}
 

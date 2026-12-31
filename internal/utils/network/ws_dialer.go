@@ -64,6 +64,14 @@ func resolveWebSocketDialAddr(addr, edgeIP string) (string, error) {
 		return addr, nil
 	}
 
+	// If edgeIP already includes a port (e.g. "1.2.3.4:443" or "[::1]:443"),
+	// validate and use it directly without doubling the port.
+	if net.ParseIP(strings.Trim(edgeIP, "[]")) == nil {
+		if h, p, err := net.SplitHostPort(edgeIP); err == nil && h != "" && p != "" {
+			return net.JoinHostPort(h, p), nil
+		}
+	}
+
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", fmt.Errorf("invalid address format, failed to parse: %w", err)
@@ -128,8 +136,9 @@ func attemptDialWebSocket(ctx context.Context, addr string, edgeIP string, bindI
 	headers.Add("X-User-Id", fmt.Sprintf("%d", randomUserID))
 	headers.Add("User-Agent", randomUserAgent)
 	for k, vals := range extraHeaders {
+		headers.Del(k)
 		for _, v := range vals {
-			headers.Set(k, v)
+			headers.Add(k, v)
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -49,7 +50,6 @@ type WsMuxConfig struct {
 	MaxRetryInterval  time.Duration
 	DialTimeOut       time.Duration
 	ReplenishInterval time.Duration
-	DecayInterval     time.Duration
 	MuxVersion        int
 	MaxFrameSize      int
 	MaxReceiveBuffer  int
@@ -62,6 +62,19 @@ type WsMuxConfig struct {
 	EdgeIP            string
 	BindIface         string
 	Paths             []config.ClientPathConfig
+}
+
+type clientSessionEntry struct {
+	session *smux.Session
+	rawConn net.Conn
+	wsConn  *websocket.Conn
+}
+
+func (e *clientSessionEntry) forceClose() {
+	utils.ForceClose(e.rawConn, e.session)
+	if e.wsConn != nil {
+		_ = e.wsConn.Close()
+	}
 }
 
 type clientPathWorker struct {
@@ -81,12 +94,18 @@ type clientPathWorker struct {
 	replenishCh chan struct{}
 	scaleUpCh   chan struct{}
 
-	dialBackoffMu sync.Mutex
-	dialNextTryAt time.Time
-	dialBackoff   time.Duration
+	epochMu     sync.Mutex
+	epoch       uint64
+	epochCtx    context.Context
+	epochCancel context.CancelFunc
+
+	dialBackoffMu     sync.Mutex
+	dialNextTryAt     time.Time
+	dialBackoff       time.Duration
+	lastBackoffUpdate time.Time
 
 	sessMu   sync.Mutex
-	sessions map[*smux.Session]struct{}
+	sessions map[*smux.Session]*clientSessionEntry
 }
 
 func generateClientID() string {
@@ -173,9 +192,6 @@ func NewWSMuxClient(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	if cfg.ReplenishInterval <= 0 {
 		cfg.ReplenishInterval = 1 * time.Second
 	}
-	if cfg.DecayInterval <= 0 {
-		cfg.DecayInterval = 15 * time.Second
-	}
 	if cfg.MaxFrameSize <= 0 {
 		cfg.MaxFrameSize = 32768
 	}
@@ -210,12 +226,16 @@ func NewWSMuxClient(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	paths := normalizeClientPaths(cfg)
 	client.workers = make([]*clientPathWorker, 0, len(paths))
 	for _, p := range paths {
+		epochCtx, epochCancel := context.WithCancel(ctx)
 		w := &clientPathWorker{
 			parent:      client,
 			path:        p,
 			replenishCh: make(chan struct{}, 1),
 			scaleUpCh:   make(chan struct{}, 32),
-			sessions:    make(map[*smux.Session]struct{}),
+			epoch:       1,
+			epochCtx:    epochCtx,
+			epochCancel: epochCancel,
+			sessions:    make(map[*smux.Session]*clientSessionEntry),
 		}
 		w.desiredPool.Store(int32(p.ConnectionPool))
 		client.workers = append(client.workers, w)
@@ -329,18 +349,49 @@ func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
 	}
 }
 
-func (w *clientPathWorker) headers() http.Header {
+func (w *clientPathWorker) currentEpoch() (uint64, context.Context) {
+	w.epochMu.Lock()
+	defer w.epochMu.Unlock()
+	return w.epoch, w.epochCtx
+}
+
+// advanceEpoch cancels any in-flight session dials belonging to the previous
+// epoch and increments the path epoch so the server evicts zombie sessions on
+// fast same-clientID reconnects.
+func (w *clientPathWorker) advanceEpoch() uint64 {
+	w.epochMu.Lock()
+	oldCancel := w.epochCancel
+	w.epoch++
+	newEpoch := w.epoch
+	w.epochCtx, w.epochCancel = context.WithCancel(w.parent.ctx)
+	w.epochMu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	return newEpoch
+}
+
+func (w *clientPathWorker) headers(epoch uint64) http.Header {
 	h := http.Header{}
 	h.Set(utils.HeaderClientID, w.parent.clientID)
 	h.Set(utils.HeaderPathName, w.path.Name)
 	h.Set(utils.HeaderPathPriority, strconv.Itoa(w.path.Priority))
 	h.Set(utils.HeaderPathWeight, strconv.Itoa(w.path.Weight))
+	h.Set(utils.HeaderPathBasePool, strconv.Itoa(w.path.ConnectionPool))
+	h.Set(utils.HeaderPathEpoch, strconv.FormatUint(epoch, 10))
 	return h
 }
 
 func (w *clientPathWorker) run() {
 	go w.runPoolMaintainer()
 	w.runControlLoop()
+	w.epochMu.Lock()
+	cancel := w.epochCancel
+	w.epochMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	w.closeAllSessions()
 }
 
@@ -378,8 +429,10 @@ func (w *clientPathWorker) runControlLoop() {
 			return
 		}
 
-		w.parent.logger.Infof("path %q: establishing %s control channel to %s (edge_ip=%s, iface=%s, priority=%d)",
-			w.path.Name, w.parent.config.Mode, w.path.RemoteAddr, w.path.EdgeIP, w.path.BindIface, w.path.Priority)
+		epoch, _ := w.currentEpoch()
+
+		w.parent.logger.Infof("path %q: establishing %s control channel to %s (edge_ip=%s, iface=%s, priority=%d, epoch=%d)",
+			w.path.Name, w.parent.config.Mode, w.path.RemoteAddr, w.path.EdgeIP, w.path.BindIface, w.path.Priority, epoch)
 
 		conn, respHeaders, err := network.WebSocketDialerWithHeaders(
 			w.parent.ctx,
@@ -387,7 +440,7 @@ func (w *clientPathWorker) runControlLoop() {
 			w.path.EdgeIP,
 			w.path.BindIface,
 			"/channel",
-			w.headers(),
+			w.headers(epoch),
 			w.parent.config.DialTimeOut,
 			w.parent.config.KeepAlive,
 			true,
@@ -416,6 +469,13 @@ func (w *clientPathWorker) runControlLoop() {
 		backoff = retryBase
 		w.resetSessionDialBackoff()
 
+		// Reset desiredPool cleanly on control reconnect so stale bursts don't replay.
+		resetDesired := int32(w.path.ConnectionPool)
+		if curActive := w.activeSessions.Load(); curActive > resetDesired {
+			resetDesired = curActive
+		}
+		w.desiredPool.Store(resetDesired)
+
 		readTimeout := 90 * time.Second
 		if w.parent.config.KeepAlive > 0 && 3*w.parent.config.KeepAlive > readTimeout {
 			readTimeout = 3 * w.parent.config.KeepAlive
@@ -427,19 +487,21 @@ func (w *clientPathWorker) runControlLoop() {
 		}
 
 		w.controlUp.Store(true)
-		w.lastHeartbeatNs.Store(time.Now().UnixNano())
 		w.parent.updateTunnelStatus()
-		w.parent.logger.Infof("path %q: control channel established (heartbeat timeout %s)", w.path.Name, readTimeout)
+		w.parent.logger.Infof("path %q: control channel established (heartbeat timeout %s, epoch=%d)", w.path.Name, readTimeout, epoch)
 
 		w.triggerReplenish()
 		timedOut := w.serveControlConn(conn, readTimeout)
 
 		w.controlUp.Store(false)
 		if timedOut {
-			// Heartbeat timeout indicates the underlying path blackholed; drop
-			// half-open tunnel sessions on this path immediately so recovery
-			// does not reuse zombie TCP sockets.
+			// Heartbeat timeout indicates the underlying path blackholed.
+			// Advance epoch (aborting hung in-flight dials and ensuring the
+			// server evicts old-epoch zombie sessions on reconnect) and force-close
+			// existing sessions immediately without blocking on TLS closeNotify.
+			w.advanceEpoch()
 			w.closeAllSessions()
+			w.desiredPool.Store(int32(w.path.ConnectionPool))
 		}
 		w.parent.updateTunnelStatus()
 
@@ -463,7 +525,8 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
 				if w.parent.ctx.Err() == nil {
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					var ne net.Error
+					if errors.As(err, &ne) && ne.Timeout() {
 						timedOut.Store(true)
 					}
 					w.heartbeatErrors.Add(1)
@@ -488,9 +551,17 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 				}
 
 			case utils.SG_Chan:
+				if !w.canDialSession() {
+					continue
+				}
 				for {
 					cur := w.desiredPool.Load()
-					if int(cur) >= w.path.MaxPool {
+					inFlight := w.activeSessions.Load() + w.dialingSessions.Load()
+					maxTarget := inFlight + 2
+					if int(maxTarget) > w.path.MaxPool {
+						maxTarget = int32(w.path.MaxPool)
+					}
+					if cur >= maxTarget {
 						break
 					}
 					if w.desiredPool.CompareAndSwap(cur, cur+1) {
@@ -524,25 +595,26 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 		case <-w.parent.ctx.Done():
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			_ = conn.WriteMessage(websocket.BinaryMessage, []byte{utils.SG_Closed})
-			_ = conn.Close()
+			utils.ForceClose(conn.NetConn(), conn)
 			<-readerDone
 			return false
 
 		case <-readerDone:
-			_ = conn.Close()
+			utils.ForceClose(conn.NetConn(), conn)
 			return timedOut.Load()
 
 		case payload := <-writeCh:
 			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err := conn.WriteMessage(websocket.BinaryMessage, payload); err != nil {
 				if w.parent.ctx.Err() == nil {
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					var ne net.Error
+					if errors.As(err, &ne) && ne.Timeout() {
 						timedOut.Store(true)
 					}
 					w.heartbeatErrors.Add(1)
 					w.parent.logger.Warnf("path %q: control channel write failed: %v", w.path.Name, err)
 				}
-				_ = conn.Close()
+				utils.ForceClose(conn.NetConn(), conn)
 				<-readerDone
 				return timedOut.Load()
 			}
@@ -553,12 +625,19 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 func (w *clientPathWorker) canDialSession() bool {
 	w.dialBackoffMu.Lock()
 	defer w.dialBackoffMu.Unlock()
-	return time.Now().After(w.dialNextTryAt) || time.Now().Equal(w.dialNextTryAt)
+	now := time.Now()
+	return now.After(w.dialNextTryAt) || now.Equal(w.dialNextTryAt)
 }
 
-func (w *clientPathWorker) recordSessionDialFailure() {
+func (w *clientPathWorker) recordSessionDialFailure(dialStartedAt time.Time) {
 	w.dialBackoffMu.Lock()
 	defer w.dialBackoffMu.Unlock()
+	// Coalesce concurrent failure waves so N parallel failing dials only double backoff once.
+	if !w.lastBackoffUpdate.IsZero() && dialStartedAt.Before(w.lastBackoffUpdate) {
+		return
+	}
+	now := time.Now()
+	w.lastBackoffUpdate = now
 	if w.dialBackoff <= 0 {
 		w.dialBackoff = w.parent.config.RetryInterval
 	} else {
@@ -567,7 +646,7 @@ func (w *clientPathWorker) recordSessionDialFailure() {
 			w.dialBackoff = w.parent.config.MaxRetryInterval
 		}
 	}
-	w.dialNextTryAt = time.Now().Add(w.dialBackoff)
+	w.dialNextTryAt = now.Add(w.dialBackoff)
 }
 
 func (w *clientPathWorker) resetSessionDialBackoff() {
@@ -575,14 +654,12 @@ func (w *clientPathWorker) resetSessionDialBackoff() {
 	defer w.dialBackoffMu.Unlock()
 	w.dialBackoff = 0
 	w.dialNextTryAt = time.Time{}
+	w.lastBackoffUpdate = time.Time{}
 }
 
 func (w *clientPathWorker) runPoolMaintainer() {
 	replenishTicker := time.NewTicker(w.parent.config.ReplenishInterval)
 	defer replenishTicker.Stop()
-
-	decayTicker := time.NewTicker(w.parent.config.DecayInterval)
-	defer decayTicker.Stop()
 
 	for {
 		select {
@@ -595,6 +672,7 @@ func (w *clientPathWorker) runPoolMaintainer() {
 			}
 
 		case <-replenishTicker.C:
+			w.trimUnusedDesiredPool()
 			if w.controlUp.Load() && w.canDialSession() {
 				w.spawnUpTo(w.path.ConnectionPool)
 			}
@@ -610,9 +688,28 @@ func (w *clientPathWorker) runPoolMaintainer() {
 				}
 				w.spawnUpTo(target)
 			}
+		}
+	}
+}
 
-		case <-decayTicker.C:
-			w.maybeDecayPool()
+// trimUnusedDesiredPool keeps desiredPool aligned with actual active+dialing
+// sessions (floored at ConnectionPool) after the server drains surplus idle sessions.
+func (w *clientPathWorker) trimUnusedDesiredPool() {
+	basePool := int32(w.path.ConnectionPool)
+	for {
+		cur := w.desiredPool.Load()
+		if cur <= basePool {
+			return
+		}
+		floor := w.activeSessions.Load() + w.dialingSessions.Load()
+		if floor < basePool {
+			floor = basePool
+		}
+		if cur <= floor {
+			return
+		}
+		if w.desiredPool.CompareAndSwap(cur, floor) {
+			return
 		}
 	}
 }
@@ -621,73 +718,31 @@ func (w *clientPathWorker) spawnUpTo(target int) {
 	if target > w.path.MaxPool {
 		target = w.path.MaxPool
 	}
-	for w.controlUp.Load() && w.parent.ctx.Err() == nil {
+	epoch, epochCtx := w.currentEpoch()
+	for w.controlUp.Load() && epochCtx.Err() == nil {
 		inFlight := int(w.activeSessions.Load() + w.dialingSessions.Load())
 		if inFlight >= target {
 			return
 		}
 		w.dialingSessions.Add(1)
-		go w.dialAndServeSession()
+		go w.dialAndServeSession(epochCtx, epoch)
 	}
-}
-
-func (w *clientPathWorker) maybeDecayPool() {
-	basePool := int32(w.path.ConnectionPool)
-	curDesired := w.desiredPool.Load()
-	active := w.activeSessions.Load()
-	dialing := w.dialingSessions.Load()
-
-	// Trim excess desiredPool if no extra sessions are active or currently dialing.
-	if curDesired > basePool && active+dialing < curDesired {
-		w.desiredPool.CompareAndSwap(curDesired, curDesired-1)
-		curDesired = w.desiredPool.Load()
-	}
-
-	// If we have more active sessions than basePool, close one idle session and
-	// lower desiredPool toward basePool. This also self-heals if an in-flight
-	// dial completed after desiredPool already decayed.
-	if active > basePool {
-		if closed := w.closeOneIdleSession(); closed {
-			if curDesired > basePool {
-				w.desiredPool.CompareAndSwap(curDesired, curDesired-1)
-			}
-			w.parent.logger.Debugf("path %q: scaled down idle session (active=%d desired=%d)", w.path.Name, active-1, w.desiredPool.Load())
-		}
-	}
-}
-
-func (w *clientPathWorker) closeOneIdleSession() bool {
-	w.sessMu.Lock()
-	var victim *smux.Session
-	for sess := range w.sessions {
-		if sess.NumStreams() == 0 {
-			victim = sess
-			break
-		}
-	}
-	w.sessMu.Unlock()
-
-	if victim != nil {
-		_ = victim.Close()
-		return true
-	}
-	return false
 }
 
 func (w *clientPathWorker) closeAllSessions() {
 	w.sessMu.Lock()
-	list := make([]*smux.Session, 0, len(w.sessions))
-	for sess := range w.sessions {
-		list = append(list, sess)
+	list := make([]*clientSessionEntry, 0, len(w.sessions))
+	for _, entry := range w.sessions {
+		list = append(list, entry)
 	}
 	w.sessMu.Unlock()
 
-	for _, sess := range list {
-		_ = sess.Close()
+	for _, entry := range list {
+		entry.forceClose()
 	}
 }
 
-func (w *clientPathWorker) dialAndServeSession() {
+func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch uint64) {
 	dialDone := false
 	finishDial := func() {
 		if !dialDone {
@@ -697,16 +752,17 @@ func (w *clientPathWorker) dialAndServeSession() {
 	}
 	defer finishDial()
 
-	w.parent.logger.Debugf("path %q: initiating new %s tunnel session to %s",
-		w.path.Name, w.parent.config.Mode, w.path.RemoteAddr)
+	dialStartedAt := time.Now()
+	w.parent.logger.Debugf("path %q: initiating new %s tunnel session to %s (epoch=%d)",
+		w.path.Name, w.parent.config.Mode, w.path.RemoteAddr, epoch)
 
 	tunnelWSConn, _, err := network.WebSocketDialerWithHeaders(
-		w.parent.ctx,
+		epochCtx,
 		w.path.RemoteAddr,
 		w.path.EdgeIP,
 		w.path.BindIface,
 		"/tunnel",
-		w.headers(),
+		w.headers(epoch),
 		w.parent.config.DialTimeOut,
 		w.parent.config.KeepAlive,
 		w.parent.config.Nodelay,
@@ -717,33 +773,58 @@ func (w *clientPathWorker) dialAndServeSession() {
 		2*1024*1024,
 	)
 	if err != nil {
-		if w.parent.ctx.Err() == nil {
+		if epochCtx.Err() == nil {
 			w.dialErrors.Add(1)
-			w.recordSessionDialFailure()
+			w.recordSessionDialFailure(dialStartedAt)
 			w.parent.logger.Errorf("path %q: tunnel session dialer: %v", w.path.Name, err)
 		}
 		return
 	}
 
-	session, err := smux.Server(tunnelWSConn.NetConn(), w.parent.smuxConfig)
+	rawConn := tunnelWSConn.NetConn()
+
+	// Send the single ready byte after HTTP 101 Upgrade finishes so the server
+	// never writes initial smux frames into gorilla/websocket's bufio.Reader.
+	writeTimeout := 10 * time.Second
+	if w.parent.config.DialTimeOut > 0 && w.parent.config.DialTimeOut < writeTimeout {
+		writeTimeout = w.parent.config.DialTimeOut
+	}
+	_ = rawConn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if _, err := rawConn.Write([]byte{utils.TunnelReadyByte}); err != nil {
+		utils.ForceClose(rawConn, tunnelWSConn)
+		if epochCtx.Err() == nil {
+			w.dialErrors.Add(1)
+			w.recordSessionDialFailure(dialStartedAt)
+			w.parent.logger.Errorf("path %q: failed to send tunnel ready byte: %v", w.path.Name, err)
+		}
+		return
+	}
+	_ = rawConn.SetWriteDeadline(time.Time{})
+
+	session, err := smux.Server(rawConn, w.parent.smuxConfig)
 	if err != nil {
-		_ = tunnelWSConn.Close()
+		utils.ForceClose(rawConn, tunnelWSConn)
 		w.dialErrors.Add(1)
-		w.recordSessionDialFailure()
+		w.recordSessionDialFailure(dialStartedAt)
 		w.parent.logger.Errorf("path %q: failed to create mux session: %v", w.path.Name, err)
 		return
 	}
 
 	w.resetSessionDialBackoff()
 
+	entry := &clientSessionEntry{
+		session: session,
+		rawConn: rawConn,
+		wsConn:  tunnelWSConn,
+	}
+
 	w.sessMu.Lock()
-	if w.parent.ctx.Err() != nil {
+	if epochCtx.Err() != nil {
 		w.sessMu.Unlock()
-		_ = session.Close()
-		_ = tunnelWSConn.Close()
+		entry.forceClose()
 		return
 	}
-	w.sessions[session] = struct{}{}
+	w.sessions[session] = entry
 	w.activeSessions.Add(1)
 	w.sessMu.Unlock()
 	finishDial()
@@ -753,9 +834,9 @@ func (w *clientPathWorker) dialAndServeSession() {
 		delete(w.sessions, session)
 		w.sessMu.Unlock()
 		w.activeSessions.Add(-1)
-		_ = session.Close()
-		_ = tunnelWSConn.Close()
-		if w.controlUp.Load() && w.parent.ctx.Err() == nil {
+		entry.forceClose()
+		w.trimUnusedDesiredPool()
+		if w.controlUp.Load() && epochCtx.Err() == nil {
 			w.triggerReplenish()
 		}
 	}()
@@ -786,7 +867,6 @@ func (w *clientPathWorker) dialAndServeSession() {
 }
 
 func (c *WsMuxTransport) localDialer(stream *smux.Stream, remoteAddr string) {
-	// Extract the port from the received address
 	port, resolvedAddr, err := network.ResolveRemoteAddr(remoteAddr)
 	if err != nil {
 		c.logger.Infof("failed to resolve remote port: %v", err)

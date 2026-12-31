@@ -267,6 +267,7 @@ func TestWSSMuxMultiSNITLSAndEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	certA, keyA := generateSelfSignedCert(t, dir, "bia2host.com")
 	certB, keyB := generateSelfSignedCert(t, dir, "ci.mitralhost.com")
+	certWild, keyWild := generateSelfSignedCert(t, dir, "*.parsabr.com")
 	certDef, keyDef := generateSelfSignedCert(t, dir, "default.example.com")
 
 	echoAddr := startEchoServer(t, ctx)
@@ -288,6 +289,7 @@ func TestWSSMuxMultiSNITLSAndEndToEnd(t *testing.T) {
 		TLSCerts: []config.TLSCertConfig{
 			{SNI: "bia2host.com", Cert: certA, Key: keyA},
 			{SNI: "ci.mitralhost.com", Cert: certB, Key: keyB},
+			{SNI: "*.parsabr.com", Cert: certWild, Key: keyWild},
 		},
 	}, quietLogger())
 	if err := srv.StartWithError(); err != nil {
@@ -301,13 +303,14 @@ func TestWSSMuxMultiSNITLSAndEndToEnd(t *testing.T) {
 		t.Fatalf("SplitHostPort: %v", err)
 	}
 
-	// Verify per-SNI TLS certificate selection on the single server listener.
+	// Verify per-SNI TLS certificate selection (exact, wildcard, and default fallback).
 	for _, tc := range []struct {
 		sni    string
 		wantCN string
 	}{
 		{sni: "bia2host.com", wantCN: "bia2host.com"},
 		{sni: "ci.mitralhost.com", wantCN: "ci.mitralhost.com"},
+		{sni: "cp.parsabr.com", wantCN: "*.parsabr.com"},
 		{sni: "unknown.example.com", wantCN: "default.example.com"},
 	} {
 		tlsConn, err := tls.Dial("tcp", tunnelAddr, &tls.Config{
@@ -335,7 +338,6 @@ func TestWSSMuxMultiSNITLSAndEndToEnd(t *testing.T) {
 		RetryInterval:     100 * time.Millisecond,
 		DialTimeOut:       3 * time.Second,
 		ReplenishInterval: 100 * time.Millisecond,
-		DecayInterval:     5 * time.Second,
 		MuxVersion:        2,
 		Mode:              config.WSSMUX,
 		Paths: []config.ClientPathConfig{
@@ -361,11 +363,11 @@ func TestWSSMuxMultiSNITLSAndEndToEnd(t *testing.T) {
 	}, quietLogger())
 	clnt.Start()
 
-	waitFor(t, 5*time.Second, "both SNI paths up with RTT", func() bool {
+	waitFor(t, 5*time.Second, "both SNI paths up with measured heartbeat RTT", func() bool {
 		rep := srv.PathStatus()
 		p1, ok1 := findPath(rep, "sni-bia2host")
 		p2, ok2 := findPath(rep, "sni-mitralhost")
-		return ok1 && ok2 && p1.Up && p2.Up && p1.ActiveSessions >= 2 && p2.ActiveSessions >= 2 && p1.LastHeartbeatAgeMs >= 0 && p2.LastHeartbeatAgeMs >= 0
+		return ok1 && ok2 && p1.Up && p2.Up && p1.ActiveSessions >= 2 && p2.ActiveSessions >= 2 && p1.HasRTT && p2.HasRTT && p1.LastHeartbeatAgeMs >= 0 && p2.LastHeartbeatAgeMs >= 0
 	})
 
 	forwardAddr := srv.LocalAddrs()[0]
@@ -397,6 +399,7 @@ func TestPriorityWarmStandbyFailoverAndFailback(t *testing.T) {
 		HeartbeatTimeout: 500 * time.Millisecond,
 		Spillover:        true,
 		ScaleCooldown:    50 * time.Millisecond,
+		DecayInterval:    250 * time.Millisecond,
 		MuxCon:           2,
 		MuxVersion:       2,
 		Mode:             config.WSMUX,
@@ -419,7 +422,6 @@ func TestPriorityWarmStandbyFailoverAndFailback(t *testing.T) {
 		MaxRetryInterval:  300 * time.Millisecond,
 		DialTimeOut:       2 * time.Second,
 		ReplenishInterval: 100 * time.Millisecond,
-		DecayInterval:     250 * time.Millisecond,
 		MuxVersion:        2,
 		Mode:              config.WSMUX,
 		Paths: []config.ClientPathConfig{
@@ -515,6 +517,7 @@ func TestPriorityWarmStandbyFailoverAndFailback(t *testing.T) {
 	case <-holdReady:
 	case <-time.After(4 * time.Second):
 		close(releaseHold)
+		wg.Wait()
 		t.Fatalf("timed out waiting for 3 concurrent failover streams on standby")
 	}
 
@@ -626,7 +629,6 @@ func TestSaturationSpilloverEnabledAndDisabled(t *testing.T) {
 			RetryInterval:     100 * time.Millisecond,
 			DialTimeOut:       2 * time.Second,
 			ReplenishInterval: 100 * time.Millisecond,
-			DecayInterval:     5 * time.Second,
 			MuxVersion:        2,
 			Mode:              config.WSMUX,
 			Paths: []config.ClientPathConfig{
@@ -886,7 +888,6 @@ func TestSilentBlackholeHeartbeatTimeoutFailover(t *testing.T) {
 		RetryInterval:     150 * time.Millisecond,
 		DialTimeOut:       1 * time.Second,
 		ReplenishInterval: 100 * time.Millisecond,
-		DecayInterval:     5 * time.Second,
 		MuxVersion:        2,
 		Mode:              config.WSMUX,
 		Paths: []config.ClientPathConfig{
@@ -956,7 +957,6 @@ func TestWeightedActiveActiveDistribution(t *testing.T) {
 		RetryInterval:     100 * time.Millisecond,
 		DialTimeOut:       2 * time.Second,
 		ReplenishInterval: 100 * time.Millisecond,
-		DecayInterval:     5 * time.Second,
 		MuxVersion:        2,
 		Mode:              config.WSMUX,
 		Paths: []config.ClientPathConfig{
@@ -1037,7 +1037,6 @@ func TestClientRestartEvictsStaleSessions(t *testing.T) {
 		RetryInterval:     100 * time.Millisecond,
 		DialTimeOut:       2 * time.Second,
 		ReplenishInterval: 100 * time.Millisecond,
-		DecayInterval:     5 * time.Second,
 		MuxVersion:        2,
 		Mode:              config.WSMUX,
 		Paths: []config.ClientPathConfig{
@@ -1051,7 +1050,8 @@ func TestClientRestartEvictsStaleSessions(t *testing.T) {
 		return ok && p.Up && p.ActiveSessions == 2
 	})
 
-	// Start client 2 on the same path name BEFORE stopping client 1 to simulate a restarted client.
+	// Start client 2 on the same path name while client 1 is still alive;
+	// server must evict client 1's sessions BEFORE c1Cancel() is called.
 	c2 := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
 		Token:             "restart-token",
 		Nodelay:           true,
@@ -1059,7 +1059,6 @@ func TestClientRestartEvictsStaleSessions(t *testing.T) {
 		RetryInterval:     100 * time.Millisecond,
 		DialTimeOut:       2 * time.Second,
 		ReplenishInterval: 100 * time.Millisecond,
-		DecayInterval:     5 * time.Second,
 		MuxVersion:        2,
 		Mode:              config.WSMUX,
 		Paths: []config.ClientPathConfig{
@@ -1067,12 +1066,12 @@ func TestClientRestartEvictsStaleSessions(t *testing.T) {
 		},
 	}, quietLogger())
 	c2.Start()
-	c1Cancel()
 
-	waitFor(t, 5*time.Second, "client 2 replaces client 1 with 1 session", func() bool {
+	waitFor(t, 5*time.Second, "server evicts live client 1 sessions in favor of client 2", func() bool {
 		p, ok := findPath(srv.PathStatus(), "p1")
 		return ok && p.Up && p.ActiveSessions == 1
 	})
+	c1Cancel()
 
 	echoRoundTrip(t, srv.LocalAddrs()[0], []byte("after-client-restart"))
 }
@@ -1136,4 +1135,467 @@ func TestWSSMuxTLSConfigValidationAndStrictSNI(t *testing.T) {
 		_ = badConn.Close()
 		t.Fatalf("expected unmatched SNI without default cert to fail TLS handshake")
 	}
+}
+
+func TestWSSMuxBlackholeUnderBulkTrafficDoesNotDeadlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	certFile, keyFile := generateSelfSignedCert(t, dir, "bh.parsabr.com")
+
+	// Start a discard sink backend so bulk writes fill the tunnel TCP send buffer quickly.
+	sinkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("sink listen: %v", err)
+	}
+	defer sinkLn.Close()
+	go func() {
+		for {
+			c, err := sinkLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:         "127.0.0.1:0",
+		Token:            "tls-bh-token",
+		Ports:            []string{"127.0.0.1:0=" + sinkLn.Addr().String(), "127.0.0.1:0=" + echoAddr},
+		Nodelay:          true,
+		KeepAlive:        10 * time.Second,
+		Heartbeat:        120 * time.Millisecond,
+		HeartbeatTimeout: 400 * time.Millisecond,
+		Spillover:        true,
+		MuxCon:           8,
+		MuxVersion:       2,
+		Mode:             config.WSSMUX,
+		TLSCertFile:      certFile,
+		TLSKeyFile:       keyFile,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	bhProxy := newBlackholeProxy(t, srv.TunnelAddr())
+	defer bhProxy.Close()
+
+	_, bhPort, _ := net.SplitHostPort(bhProxy.addr)
+	_, srvPort, _ := net.SplitHostPort(srv.TunnelAddr())
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:             "tls-bh-token",
+		Nodelay:           true,
+		KeepAlive:         10 * time.Second,
+		RetryInterval:     150 * time.Millisecond,
+		DialTimeOut:       1 * time.Second,
+		ReplenishInterval: 100 * time.Millisecond,
+		MuxVersion:        2,
+		Mode:              config.WSSMUX,
+		Paths: []config.ClientPathConfig{
+			{Name: "tls-primary", RemoteAddr: "bh.parsabr.com:" + bhPort, EdgeIP: "127.0.0.1", Priority: 1, Weight: 1, ConnectionPool: 1, MaxPool: 2},
+			{Name: "tls-standby", RemoteAddr: "bh.parsabr.com:" + srvPort, EdgeIP: "127.0.0.1", Priority: 2, Weight: 1, ConnectionPool: 1, MaxPool: 2},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "both TLS paths up", func() bool {
+		rep := srv.PathStatus()
+		p1, ok1 := findPath(rep, "tls-primary")
+		p2, ok2 := findPath(rep, "tls-standby")
+		return ok1 && ok2 && p1.Up && p2.Up && rep.ActivePriorityTier == 1
+	})
+
+	addrs := srv.LocalAddrs()
+	sinkForwardAddr, echoForwardAddr := addrs[0], addrs[1]
+
+	// Freeze the primary TLS path, then blast >4 MiB over it to wedge tls.Conn.Write().
+	bulkConn, err := net.DialTimeout("tcp", sinkForwardAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial sink forward: %v", err)
+	}
+	defer bulkConn.Close()
+
+	bhProxy.Freeze()
+
+	chunk := bytes.Repeat([]byte("A"), 64*1024)
+	bulkDone := make(chan struct{})
+	go func() {
+		defer close(bulkDone)
+		_ = bulkConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		for i := 0; i < 96; i++ {
+			if _, err := bulkConn.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Despite blocked tls.Conn.Write holding out.Lock(), ForceClose must evict
+	// tls-primary promptly on HeartbeatTimeout without deadlocking.
+	waitFor(t, 3*time.Second, "tls-primary evicted under bulk blackhole and tier 2 active", func() bool {
+		rep := srv.PathStatus()
+		p1, ok1 := findPath(rep, "tls-primary")
+		return ok1 && !p1.Up && p1.ActiveSessions == 0 && rep.ActivePriorityTier == 2
+	})
+
+	echoRoundTrip(t, echoForwardAddr, []byte("tls-standby-ok"))
+	_ = bulkConn.Close()
+	<-bulkDone
+}
+
+// switchableProxy can freeze existing sockets into a blackhole while later
+// routing newly dialed connections normally (simulating a NAT/relay rotation
+// where old 5-tuples are silently dropped while new dials succeed).
+type switchableProxy struct {
+	targetAddr string
+	addr       string
+
+	mu       sync.Mutex
+	ln       net.Listener
+	gen      int
+	frozen   map[int]bool
+	conns    []net.Conn
+	closeCh  chan struct{}
+}
+
+func newSwitchableProxy(t *testing.T, targetAddr string) *switchableProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("switchableProxy listen: %v", err)
+	}
+	p := &switchableProxy{
+		targetAddr: targetAddr,
+		addr:       ln.Addr().String(),
+		ln:         ln,
+		frozen:     make(map[int]bool),
+		closeCh:    make(chan struct{}),
+	}
+	go p.acceptLoop(ln)
+	return p
+}
+
+// RotateBlackhole silently freezes all currently established connections while
+// allowing new connections dialed afterward to flow normally.
+func (p *switchableProxy) RotateBlackhole() {
+	p.mu.Lock()
+	p.frozen[p.gen] = true
+	p.gen++
+	p.mu.Unlock()
+}
+
+func (p *switchableProxy) isFrozen(gen int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.frozen[gen]
+}
+
+func (p *switchableProxy) Close() {
+	p.mu.Lock()
+	ln := p.ln
+	p.ln = nil
+	conns := append([]net.Conn(nil), p.conns...)
+	p.conns = nil
+	p.mu.Unlock()
+	select {
+	case <-p.closeCh:
+	default:
+		close(p.closeCh)
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (p *switchableProxy) acceptLoop(ln net.Listener) {
+	for {
+		src, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		p.mu.Lock()
+		connGen := p.gen
+		p.mu.Unlock()
+
+		dst, err := net.DialTimeout("tcp", p.targetAddr, 2*time.Second)
+		if err != nil {
+			_ = src.Close()
+			continue
+		}
+		p.mu.Lock()
+		p.conns = append(p.conns, src, dst)
+		p.mu.Unlock()
+
+		pump := func(w, r net.Conn) {
+			buf := make([]byte, 4096)
+			for {
+				n, err := r.Read(buf)
+				if n > 0 {
+					if p.isFrozen(connGen) {
+						<-p.closeCh
+						return
+					}
+					if _, werr := w.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}
+		go func() {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); pump(dst, src) }()
+			go func() { defer wg.Done(); pump(src, dst) }()
+			wg.Wait()
+			_ = src.Close()
+			_ = dst.Close()
+		}()
+	}
+}
+
+func TestSameClientIDReconnectAfterBlackholeEvictsZombies(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:         "127.0.0.1:0",
+		Token:            "epoch-token",
+		Ports:            []string{"127.0.0.1:0=" + echoAddr},
+		Nodelay:          true,
+		KeepAlive:        10 * time.Second,
+		Heartbeat:        120 * time.Millisecond,
+		HeartbeatTimeout: 400 * time.Millisecond,
+		Spillover:        true,
+		MuxCon:           8,
+		MuxVersion:       2,
+		Mode:             config.WSMUX,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	rotProxy := newSwitchableProxy(t, srv.TunnelAddr())
+	defer rotProxy.Close()
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:             "epoch-token",
+		Nodelay:           true,
+		KeepAlive:         10 * time.Second,
+		RetryInterval:     100 * time.Millisecond,
+		DialTimeOut:       2 * time.Second,
+		ReplenishInterval: 100 * time.Millisecond,
+		MuxVersion:        2,
+		Mode:              config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{Name: "mlv-rot", RemoteAddr: rotProxy.addr, Priority: 1, Weight: 1, ConnectionPool: 2, MaxPool: 4},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "mlv-rot initially up with 2 sessions", func() bool {
+		p, ok := findPath(srv.PathStatus(), "mlv-rot")
+		return ok && p.Up && p.ActiveSessions == 2
+	})
+
+	forwardAddr := srv.LocalAddrs()[0]
+	echoRoundTrip(t, forwardAddr, []byte("before-rotation"))
+
+	// Silently freeze all existing TCP sockets (old Mullvad relay) while allowing
+	// newly dialed connections (new Mullvad relay) to succeed immediately.
+	rotProxy.RotateBlackhole()
+
+	// Wait for client timeout + epoch bump + fresh reconnect. Old-epoch zombie
+	// sessions must be evicted so only the 2 fresh sessions remain.
+	waitFor(t, 4*time.Second, "mlv-rot recovered with fresh epoch and exactly 2 live sessions", func() bool {
+		p, ok := findPath(srv.PathStatus(), "mlv-rot")
+		return ok && p.Up && p.ActiveSessions == 2 && p.HeartbeatErrors >= 1
+	})
+
+	// All 6 sequential echo requests must succeed without hitting any dead zombie session.
+	for i := 0; i < 6; i++ {
+		echoRoundTrip(t, forwardAddr, []byte(fmt.Sprintf("after-rotation-%d", i)))
+	}
+	p, _ := findPath(srv.PathStatus(), "mlv-rot")
+	if p.OpenErrors != 0 {
+		t.Fatalf("expected 0 OpenErrors after epoch zombie eviction, got %d", p.OpenErrors)
+	}
+}
+
+func TestServerCoordinatedDecayDoesNotDropActiveStreams(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:         "127.0.0.1:0",
+		Token:            "decay-token",
+		Ports:            []string{"127.0.0.1:0=" + echoAddr},
+		Nodelay:          true,
+		KeepAlive:        10 * time.Second,
+		Heartbeat:        200 * time.Millisecond,
+		HeartbeatTimeout: 1 * time.Second,
+		Spillover:        true,
+		ScaleCooldown:    50 * time.Millisecond,
+		DecayInterval:    200 * time.Millisecond,
+		MuxCon:           2,
+		MuxVersion:       2,
+		Mode:             config.WSMUX,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:             "decay-token",
+		Nodelay:           true,
+		KeepAlive:         10 * time.Second,
+		RetryInterval:     100 * time.Millisecond,
+		DialTimeOut:       2 * time.Second,
+		ReplenishInterval: 100 * time.Millisecond,
+		MuxVersion:        2,
+		Mode:              config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{Name: "p1", RemoteAddr: srv.TunnelAddr(), Priority: 1, Weight: 1, ConnectionPool: 1, MaxPool: 4},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "p1 up with 1 baseline session", func() bool {
+		p, ok := findPath(srv.PathStatus(), "p1")
+		return ok && p.Up && p.ActiveSessions == 1
+	})
+
+	forwardAddr := srv.LocalAddrs()[0]
+
+	// Open 3 concurrent long-lived connections so p1 scales up to >=2 sessions.
+	held := make([]net.Conn, 0, 3)
+	for i := 0; i < 3; i++ {
+		c, err := net.DialTimeout("tcp", forwardAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		msg := []byte(fmt.Sprintf("live-%d", i))
+		if _, err := c.Write(msg); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		held = append(held, c)
+	}
+
+	// Hold streams across several DecayInterval ticks and verify none are dropped.
+	time.Sleep(600 * time.Millisecond)
+	for i, c := range held {
+		msg := []byte(fmt.Sprintf("still-alive-%d", i))
+		if _, err := c.Write(msg); err != nil {
+			t.Fatalf("active stream %d dropped during decay ticks: %v", i, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("active stream %d read failed after decay ticks: %v", i, err)
+		}
+		if !bytes.Equal(got, msg) {
+			t.Fatalf("active stream %d mismatch", i)
+		}
+	}
+
+	// Close all streams -> server must drain surplus idle sessions cleanly back to 1.
+	for _, c := range held {
+		_ = c.Close()
+	}
+
+	waitFor(t, 5*time.Second, "p1 drains back to baseline 1 session when idle", func() bool {
+		p, ok := findPath(srv.PathStatus(), "p1")
+		return ok && p.Up && p.ActiveSessions == 1 && p.ActiveStreams == 0
+	})
+}
+
+func TestWSMuxIPv6EdgeIPAndLoopbackBind(t *testing.T) {
+	// Skip gracefully if IPv6 loopback is unavailable in the container/host.
+	probeLn, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	_ = probeLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:         "[::1]:0",
+		Token:            "ipv6-token",
+		Ports:            []string{"127.0.0.1:0=" + echoAddr},
+		Nodelay:          true,
+		KeepAlive:        10 * time.Second,
+		Heartbeat:        200 * time.Millisecond,
+		HeartbeatTimeout: 1 * time.Second,
+		Spillover:        true,
+		MuxCon:           8,
+		MuxVersion:       2,
+		Mode:             config.WSMUX,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	_, port, err := net.SplitHostPort(srv.TunnelAddr())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:             "ipv6-token",
+		Nodelay:           true,
+		KeepAlive:         10 * time.Second,
+		RetryInterval:     100 * time.Millisecond,
+		DialTimeOut:       2 * time.Second,
+		ReplenishInterval: 100 * time.Millisecond,
+		MuxVersion:        2,
+		Mode:              config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{
+				Name:           "v6-edge",
+				RemoteAddr:     "parsabr.example.com:" + port,
+				EdgeIP:         "::1",
+				BindIface:      "::1",
+				Priority:       1,
+				Weight:         1,
+				ConnectionPool: 1,
+				MaxPool:        2,
+			},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "v6-edge path up", func() bool {
+		p, ok := findPath(srv.PathStatus(), "v6-edge")
+		return ok && p.Up && p.HasRTT
+	})
+
+	echoRoundTrip(t, srv.LocalAddrs()[0], []byte("hello-over-ipv6-edge-ip"))
 }

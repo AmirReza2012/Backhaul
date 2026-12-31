@@ -3,12 +3,14 @@ package transport
 import (
 	"context"
 	"math"
+	"net"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/web"
 	"github.com/xtaci/smux"
 )
@@ -25,17 +27,33 @@ type trackedSession struct {
 	id            uint64
 	pathName      string
 	clientID      string
+	epoch         uint64
+	rawConn       net.Conn
 	session       *smux.Session
 	activeStreams atomic.Int32
+	lastIdleNs    atomic.Int64
 	maxStreams    int32
 	closed        atomic.Bool
+}
+
+func (ts *trackedSession) forceClose() {
+	ts.closed.Store(true)
+	utils.ForceClose(ts.rawConn, ts.session)
+}
+
+func (ts *trackedSession) releaseStream() {
+	if ts.activeStreams.Add(-1) == 0 {
+		ts.lastIdleNs.Store(time.Now().UnixNano())
+	}
 }
 
 type serverPathState struct {
 	name            string
 	priority        int
 	weight          int
+	basePool        int
 	clientID        string
+	epoch           uint64
 	controlConn     *websocket.Conn
 	controlCancel   context.CancelFunc
 	reqNewConnChan  chan struct{}
@@ -53,14 +71,16 @@ type serverPathState struct {
 
 type pathScheduler struct {
 	mu            sync.Mutex
+	closed        bool
 	paths         map[string]*serverPathState
 	nextSessionID uint64
 	rrCounter     uint64
 	scaleCooldown time.Duration
 	capacityCh    chan struct{}
+	onChange      func()
 }
 
-func newPathScheduler(scaleCooldown time.Duration) *pathScheduler {
+func newPathScheduler(scaleCooldown time.Duration, onChange func()) *pathScheduler {
 	if scaleCooldown <= 0 {
 		scaleCooldown = 250 * time.Millisecond
 	}
@@ -68,6 +88,7 @@ func newPathScheduler(scaleCooldown time.Duration) *pathScheduler {
 		paths:         make(map[string]*serverPathState),
 		scaleCooldown: scaleCooldown,
 		capacityCh:    make(chan struct{}, 1),
+		onChange:      onChange,
 	}
 }
 
@@ -82,7 +103,13 @@ func (sc *pathScheduler) notifyCapacity() {
 	}
 }
 
-func (sc *pathScheduler) getOrCreateLocked(name string, priority, weight int) *serverPathState {
+func (sc *pathScheduler) fireOnChange() {
+	if sc.onChange != nil {
+		sc.onChange()
+	}
+}
+
+func (sc *pathScheduler) getOrCreateLocked(name string, priority, weight, basePool int) *serverPathState {
 	if name == "" {
 		name = "default"
 	}
@@ -92,12 +119,16 @@ func (sc *pathScheduler) getOrCreateLocked(name string, priority, weight int) *s
 	if weight <= 0 {
 		weight = 1
 	}
+	if basePool <= 0 {
+		basePool = 1
+	}
 	p, ok := sc.paths[name]
 	if !ok {
 		p = &serverPathState{
 			name:     name,
 			priority: priority,
 			weight:   weight,
+			basePool: basePool,
 		}
 		sc.paths[name] = p
 	}
@@ -105,14 +136,18 @@ func (sc *pathScheduler) getOrCreateLocked(name string, priority, weight int) *s
 }
 
 // registerControl attaches a new /channel WebSocket connection to a path.
-// Any superseded control connection or stale sessions from a restarted clientID
-// are returned for the caller to close outside the scheduler lock.
+// Returns accepted=false if the scheduler is closed or the incoming epoch is
+// older than an active control connection for the same clientID.
+// Any superseded control connection or stale sessions from a prior clientID or
+// epoch are returned for the caller to close outside the scheduler lock.
 func (sc *pathScheduler) registerControl(
 	name, clientID string,
-	priority, weight int,
+	epoch uint64,
+	priority, weight, basePool int,
 	conn *websocket.Conn,
 	cancel context.CancelFunc,
 ) (
+	accepted bool,
 	state *serverPathState,
 	reqCh chan struct{},
 	oldConn *websocket.Conn,
@@ -122,14 +157,28 @@ func (sc *pathScheduler) registerControl(
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 
-	p := sc.getOrCreateLocked(name, priority, weight)
+	if sc.closed {
+		return false, nil, nil, nil, nil, nil
+	}
+
+	p := sc.getOrCreateLocked(name, priority, weight, basePool)
+
+	// Reject strictly older epochs from the same client process.
+	if clientID != "" && p.clientID == clientID && epoch > 0 && p.epoch > 0 && epoch < p.epoch {
+		return false, nil, nil, nil, nil, nil
+	}
+
 	oldConn = p.controlConn
 	oldCancel = p.controlCancel
 
-	if clientID != "" && p.clientID != "" && p.clientID != clientID {
+	clientChanged := clientID != "" && p.clientID != "" && p.clientID != clientID
+	epochChanged := epoch > 0 && p.epoch > 0 && epoch != p.epoch
+	if clientChanged || epochChanged {
 		kept := p.sessions[:0]
 		for _, ts := range p.sessions {
-			if ts.clientID != clientID {
+			matchesClient := clientID == "" || ts.clientID == clientID
+			matchesEpoch := epoch == 0 || ts.epoch == epoch
+			if !matchesClient || !matchesEpoch {
 				ts.closed.Store(true)
 				staleSessions = append(staleSessions, ts)
 			} else {
@@ -145,8 +194,14 @@ func (sc *pathScheduler) registerControl(
 	if weight > 0 {
 		p.weight = weight
 	}
+	if basePool > 0 {
+		p.basePool = basePool
+	}
 	if clientID != "" {
 		p.clientID = clientID
+	}
+	if epoch > 0 {
+		p.epoch = epoch
 	}
 
 	reqCh = make(chan struct{}, 64)
@@ -154,10 +209,9 @@ func (sc *pathScheduler) registerControl(
 	p.controlCancel = cancel
 	p.reqNewConnChan = reqCh
 	p.controlUp = true
-	p.lastHeartbeat = time.Now()
 
 	sc.notifyCapacity()
-	return p, reqCh, oldConn, oldCancel, staleSessions
+	return true, p, reqCh, oldConn, oldCancel, staleSessions
 }
 
 func (sc *pathScheduler) unregisterControl(state *serverPathState, conn *websocket.Conn, evictSessions bool) []*trackedSession {
@@ -205,19 +259,44 @@ func (sc *pathScheduler) recordHeartbeat(state *serverPathState, sentUnixNano in
 	}
 }
 
-func (sc *pathScheduler) addSession(name, clientID string, priority, weight int, sess *smux.Session, maxStreams int) *trackedSession {
+func (sc *pathScheduler) addSession(
+	name, clientID string,
+	epoch uint64,
+	priority, weight, basePool int,
+	rawConn net.Conn,
+	sess *smux.Session,
+	maxStreams int,
+) *trackedSession {
 	if maxStreams < 1 {
 		maxStreams = 1
 	}
 
 	sc.mu.Lock()
-	p := sc.getOrCreateLocked(name, priority, weight)
-	// Reject stale sessions from an old client process if a newer clientID already owns this path.
-	if clientID != "" && p.clientID != "" && p.clientID != clientID && p.controlUp {
+	if sc.closed {
 		sc.mu.Unlock()
-		_ = sess.Close()
+		utils.ForceClose(rawConn, sess)
 		return nil
 	}
+
+	p := sc.getOrCreateLocked(name, priority, weight, basePool)
+
+	// Reject stale sessions from an older client process or older epoch.
+	if clientID != "" && p.clientID != "" && p.clientID != clientID && p.controlUp {
+		sc.mu.Unlock()
+		utils.ForceClose(rawConn, sess)
+		return nil
+	}
+	if epoch > 0 && p.epoch > 0 && epoch < p.epoch {
+		sc.mu.Unlock()
+		utils.ForceClose(rawConn, sess)
+		return nil
+	}
+	if epoch > 0 && p.epoch > 0 && epoch != p.epoch && p.controlUp {
+		sc.mu.Unlock()
+		utils.ForceClose(rawConn, sess)
+		return nil
+	}
+
 	if !p.controlUp {
 		if priority > 0 {
 			p.priority = priority
@@ -225,8 +304,14 @@ func (sc *pathScheduler) addSession(name, clientID string, priority, weight int,
 		if weight > 0 {
 			p.weight = weight
 		}
+		if basePool > 0 {
+			p.basePool = basePool
+		}
 		if clientID != "" {
 			p.clientID = clientID
+		}
+		if epoch > 0 {
+			p.epoch = epoch
 		}
 	}
 
@@ -235,13 +320,17 @@ func (sc *pathScheduler) addSession(name, clientID string, priority, weight int,
 		id:         sc.nextSessionID,
 		pathName:   p.name,
 		clientID:   clientID,
+		epoch:      epoch,
+		rawConn:    rawConn,
 		session:    sess,
 		maxStreams: int32(maxStreams),
 	}
+	ts.lastIdleNs.Store(time.Now().UnixNano())
 	p.sessions = append(p.sessions, ts)
 	sc.mu.Unlock()
 
 	sc.notifyCapacity()
+	sc.fireOnChange()
 
 	go func() {
 		// Wait on AcceptStream rather than CloseChan alone: xtaci/smux signals
@@ -251,7 +340,7 @@ func (sc *pathScheduler) addSession(name, clientID string, priority, weight int,
 		for {
 			st, err := sess.AcceptStream()
 			if err != nil {
-				_ = sess.Close()
+				ts.forceClose()
 				sc.removeSession(ts)
 				return
 			}
@@ -268,25 +357,33 @@ func (sc *pathScheduler) removeSession(ts *trackedSession) {
 	}
 	ts.closed.Store(true)
 
+	removed := false
 	sc.mu.Lock()
 	if p, ok := sc.paths[ts.pathName]; ok {
 		for i, cur := range p.sessions {
 			if cur == ts {
 				p.sessions = append(p.sessions[:i], p.sessions[i+1:]...)
+				removed = true
 				break
 			}
 		}
 	}
 	sc.mu.Unlock()
+
+	if removed {
+		sc.fireOnChange()
+	}
 }
 
-func (sc *pathScheduler) markSessionFailed(ts *trackedSession) chan struct{} {
+// markSessionFailed evicts a session that failed OpenStream/SendBinaryString
+// and forces its underlying connection closed without ratcheting desiredPool
+// via SG_Chan (the client automatically replenishes closed baseline sessions).
+func (sc *pathScheduler) markSessionFailed(ts *trackedSession) {
 	if ts == nil {
-		return nil
+		return
 	}
 	ts.closed.Store(true)
 
-	var reqCh chan struct{}
 	sc.mu.Lock()
 	if p, ok := sc.paths[ts.pathName]; ok {
 		p.openErrors.Add(1)
@@ -296,18 +393,55 @@ func (sc *pathScheduler) markSessionFailed(ts *trackedSession) chan struct{} {
 				break
 			}
 		}
-		if p.controlUp && p.reqNewConnChan != nil {
-			now := time.Now()
-			if now.Sub(p.lastScaleReq) >= sc.scaleCooldown {
-				p.lastScaleReq = now
-				reqCh = p.reqNewConnChan
+	}
+	sc.mu.Unlock()
+
+	go ts.forceClose()
+	sc.fireOnChange()
+}
+
+// decaySurplusSessions safely drains and closes at most one idle surplus
+// session per path when a path has scaled above its baseline pool and has
+// been idle for at least idleThreshold. Because removal happens under sc.mu
+// while activeStreams == 0, acquireSession can never race a closing session.
+func (sc *pathScheduler) decaySurplusSessions(idleThreshold time.Duration) int {
+	if idleThreshold <= 0 {
+		return 0
+	}
+	now := time.Now()
+	var victims []*trackedSession
+
+	sc.mu.Lock()
+	sc.pruneClosedLocked()
+	for _, p := range sc.paths {
+		basePool := p.basePool
+		if basePool < 1 {
+			basePool = 1
+		}
+		if len(p.sessions) <= basePool {
+			continue
+		}
+		if !p.lastScaleReq.IsZero() && now.Sub(p.lastScaleReq) < idleThreshold {
+			continue
+		}
+		for i, ts := range p.sessions {
+			if ts.activeStreams.Load() == 0 && now.Sub(time.Unix(0, ts.lastIdleNs.Load())) >= idleThreshold {
+				ts.closed.Store(true)
+				p.sessions = append(p.sessions[:i], p.sessions[i+1:]...)
+				victims = append(victims, ts)
+				break
 			}
 		}
 	}
 	sc.mu.Unlock()
 
-	_ = ts.session.Close()
-	return reqCh
+	for _, ts := range victims {
+		go ts.forceClose()
+	}
+	if len(victims) > 0 {
+		sc.fireOnChange()
+	}
+	return len(victims)
 }
 
 func (sc *pathScheduler) recordStreamOpened(pathName string) {
@@ -347,10 +481,10 @@ func (sc *pathScheduler) maybeQueueScaleLocked(p *serverPathState, now time.Time
 }
 
 // acquireSession selects a live session from the highest-priority (lowest priority number)
-// healthy tier with available stream capacity. When a higher-priority tier is saturated,
-// it queues scale-up requests on that tier and (when spillover is true) spills over to the
-// next healthy priority tier.
-func (sc *pathScheduler) acquireSession(spillover bool) (*trackedSession, []chan struct{}, acquireResult) {
+// healthy tier with available stream capacity, skipping any paths in excludePaths.
+// When a higher-priority tier is saturated, it queues scale-up requests on that tier and
+// (when spillover is true) spills over to the next healthy priority tier.
+func (sc *pathScheduler) acquireSession(spillover bool, excludePaths map[string]struct{}) (*trackedSession, []chan struct{}, acquireResult) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 
@@ -359,6 +493,9 @@ func (sc *pathScheduler) acquireSession(spillover bool) (*trackedSession, []chan
 	tiersMap := make(map[int][]*serverPathState)
 	for _, p := range sc.paths {
 		if !p.controlUp || len(p.sessions) == 0 {
+			continue
+		}
+		if _, excluded := excludePaths[p.name]; excluded {
 			continue
 		}
 		tiersMap[p.priority] = append(tiersMap[p.priority], p)
@@ -455,18 +592,6 @@ func (sc *pathScheduler) acquireSession(spillover bool) (*trackedSession, []chan
 	return nil, scaleTargets, acquireSaturated
 }
 
-func (sc *pathScheduler) hasAnyUpPath() bool {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	sc.pruneClosedLocked()
-	for _, p := range sc.paths {
-		if p.controlUp && len(p.sessions) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func (sc *pathScheduler) snapshot() web.PathStatusReport {
 	now := time.Now()
 	sc.mu.Lock()
@@ -510,8 +635,10 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 			Up:                 up,
 			ControlUp:          p.controlUp,
 			ActiveSessions:     liveSessions,
+			TargetPool:         p.basePool,
 			ActiveStreams:      int(activeStreams),
 			MaxStreams:         int(maxStreams),
+			HasRTT:             p.hasRTT,
 			LastRTTMs:          p.lastRTTMs,
 			EWMARTTMs:          p.ewmaRTTMs,
 			LastHeartbeatAgeMs: hbAgeMs,
@@ -538,6 +665,7 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 
 func (sc *pathScheduler) closeAll() {
 	sc.mu.Lock()
+	sc.closed = true
 	var conns []*websocket.Conn
 	var cancels []context.CancelFunc
 	var sessions []*trackedSession
@@ -565,9 +693,9 @@ func (sc *pathScheduler) closeAll() {
 		cancel()
 	}
 	for _, conn := range conns {
-		_ = conn.Close()
+		utils.ForceClose(conn.NetConn(), conn)
 	}
 	for _, ts := range sessions {
-		_ = ts.session.Close()
+		ts.forceClose()
 	}
 }

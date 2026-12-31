@@ -165,4 +165,49 @@ func TestEffectivePathsLegacyAndValidation(t *testing.T) {
 	if paths[0].Name != "path-1" || paths[0].MaxPool != 6 {
 		t.Fatalf("expected auto name path-1 and clamped MaxPool=6, got %+v", paths[0])
 	}
+
+	// Invalid remote_addr (missing port)
+	badRemote := ClientConfig{
+		Paths: []ClientPathConfig{{Name: "p1", RemoteAddr: "bia2host.com"}},
+	}
+	if _, err := badRemote.EffectivePaths(); err == nil {
+		t.Fatalf("expected error for remote_addr without port")
+	}
+
+	// Negative priority/weight/pool/max_pool rejected
+	for name, cfg := range map[string]ClientConfig{
+		"negative priority": {RemoteAddr: "bia2host.com:443", Paths: []ClientPathConfig{{Priority: -1}}},
+		"negative weight":   {RemoteAddr: "bia2host.com:443", Paths: []ClientPathConfig{{Weight: -1}}},
+		"negative pool":     {RemoteAddr: "bia2host.com:443", Paths: []ClientPathConfig{{ConnectionPool: -2}}},
+		"negative max_pool": {RemoteAddr: "bia2host.com:443", Paths: []ClientPathConfig{{MaxPool: -5}}},
+	} {
+		if _, err := cfg.EffectivePaths(); err == nil {
+			t.Fatalf("expected error for %s", name)
+		}
+	}
+}
+
+func TestServerAndClientValidation(t *testing.T) {
+	// heartbeat_timeout <= heartbeat must fail
+	if err := (&ServerConfig{Transport: WSSMUX, Heartbeat: 40, HeartbeatTimeout: 40}).Validate(); err == nil {
+		t.Fatalf("expected error when heartbeat_timeout == heartbeat")
+	}
+	if err := (&ServerConfig{Transport: WSSMUX, Heartbeat: 40, HeartbeatTimeout: 15}).Validate(); err == nil {
+		t.Fatalf("expected error when heartbeat_timeout < heartbeat")
+	}
+	if err := (&ServerConfig{Transport: WSSMUX, Heartbeat: 15, HeartbeatTimeout: 35}).Validate(); err != nil {
+		t.Fatalf("unexpected error for valid heartbeat_timeout: %v", err)
+	}
+	if err := (&ServerConfig{Transport: TCP, TLSCerts: []TLSCertConfig{{SNI: "a.com", Cert: "c", Key: "k"}}}).Validate(); err == nil {
+		t.Fatalf("expected error for tls_certs on tcp transport")
+	}
+	if err := (&ServerConfig{Transport: TCP, WebAddr: "127.0.0.1:2061"}).Validate(); err == nil {
+		t.Fatalf("expected error for server web_addr on tcp transport")
+	}
+	if err := (&ClientConfig{Transport: TCP, WebAddr: "127.0.0.1:2061", RemoteAddr: "1.2.3.4:443"}).Validate(); err == nil {
+		t.Fatalf("expected error for client web_addr on tcp transport")
+	}
+	if err := (&ClientConfig{Transport: TCP, Paths: []ClientPathConfig{{RemoteAddr: "1.2.3.4:443"}}}).Validate(); err == nil {
+		t.Fatalf("expected error for client paths on tcp transport")
+	}
 }

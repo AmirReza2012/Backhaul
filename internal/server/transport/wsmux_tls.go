@@ -9,7 +9,8 @@ import (
 )
 
 // buildServerTLSConfig constructs a TLS configuration supporting a default
-// certificate/key pair, per-SNI certificates via [[server.tls_certs]], or both.
+// certificate/key pair, per-SNI certificates via [[server.tls_certs]] (exact
+// hostname or single-label wildcard like "*.example.com"), or both.
 func buildServerTLSConfig(defaultCertFile, defaultKeyFile string, sniCerts []config.TLSCertConfig) (*tls.Config, error) {
 	var defaultCert *tls.Certificate
 	defaultCertFile = strings.TrimSpace(defaultCertFile)
@@ -26,8 +27,10 @@ func buildServerTLSConfig(defaultCertFile, defaultKeyFile string, sniCerts []con
 	}
 
 	certsBySNI := make(map[string]*tls.Certificate, len(sniCerts))
+	wildcardCerts := make(map[string]*tls.Certificate)
+
 	for _, entry := range sniCerts {
-		sni := strings.ToLower(strings.TrimSpace(entry.SNI))
+		sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(entry.SNI), "."))
 		certFile := strings.TrimSpace(entry.Cert)
 		keyFile := strings.TrimSpace(entry.Key)
 		if sni == "" {
@@ -36,18 +39,35 @@ func buildServerTLSConfig(defaultCertFile, defaultKeyFile string, sniCerts []con
 		if certFile == "" || keyFile == "" {
 			return nil, fmt.Errorf("tls_certs entry for SNI %q requires both cert and key", sni)
 		}
-		if _, exists := certsBySNI[sni]; exists {
-			return nil, fmt.Errorf("duplicate tls_certs entry for SNI %q", sni)
+
+		isWildcard := strings.HasPrefix(sni, "*.")
+		if isWildcard {
+			suffix := sni[1:] // ".example.com"
+			if len(suffix) < 2 || strings.Contains(suffix[1:], "*") {
+				return nil, fmt.Errorf("invalid wildcard SNI %q", entry.SNI)
+			}
+			if _, exists := wildcardCerts[suffix]; exists {
+				return nil, fmt.Errorf("duplicate tls_certs entry for SNI %q", sni)
+			}
+		} else {
+			if _, exists := certsBySNI[sni]; exists {
+				return nil, fmt.Errorf("duplicate tls_certs entry for SNI %q", sni)
+			}
 		}
+
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load TLS certificate for SNI %q: %w", sni, err)
 		}
 		c := cert
-		certsBySNI[sni] = &c
+		if isWildcard {
+			wildcardCerts[sni[1:]] = &c
+		} else {
+			certsBySNI[sni] = &c
+		}
 	}
 
-	if defaultCert == nil && len(certsBySNI) == 0 {
+	if defaultCert == nil && len(certsBySNI) == 0 && len(wildcardCerts) == 0 {
 		return nil, fmt.Errorf("no TLS certificates configured: set tls_cert/tls_key or [[server.tls_certs]]")
 	}
 
@@ -55,9 +75,14 @@ func buildServerTLSConfig(defaultCertFile, defaultKeyFile string, sniCerts []con
 		MinVersion: tls.VersionTLS12,
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if hello != nil {
-				sni := strings.ToLower(strings.TrimSpace(hello.ServerName))
+				sni := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hello.ServerName), "."))
 				if cert, ok := certsBySNI[sni]; ok {
 					return cert, nil
+				}
+				if dot := strings.IndexByte(sni, '.'); dot > 0 {
+					if cert, ok := wildcardCerts[sni[dot:]]; ok {
+						return cert, nil
+					}
 				}
 			}
 			if defaultCert != nil {

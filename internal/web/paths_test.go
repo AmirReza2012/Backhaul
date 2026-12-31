@@ -34,6 +34,7 @@ func TestAPIPathsAndPrometheusMetrics(t *testing.T) {
 					ActiveSessions:     4,
 					ActiveStreams:      12,
 					MaxStreams:         64,
+					HasRTT:             true,
 					LastRTTMs:          42.5,
 					EWMARTTMs:          40.25,
 					LastHeartbeatAgeMs: 120,
@@ -52,10 +53,21 @@ func TestAPIPathsAndPrometheusMetrics(t *testing.T) {
 					ActiveSessions:     1,
 					ActiveStreams:      0,
 					MaxStreams:         16,
+					HasRTT:             true,
 					LastRTTMs:          55.0,
 					EWMARTTMs:          55.0,
 					LastHeartbeatAgeMs: 200,
 					TotalStreams:       0,
+				},
+				{
+					Name:               "unmeasured",
+					Priority:           3,
+					Weight:             1,
+					State:              "degraded",
+					Up:                 false,
+					ControlUp:          true,
+					HasRTT:             false,
+					LastHeartbeatAgeMs: -1,
 				},
 			},
 		}
@@ -79,7 +91,7 @@ func TestAPIPathsAndPrometheusMetrics(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("unmarshal /api/paths: %v", err)
 	}
-	if got.Role != "server" || got.ActivePriorityTier != 1 || len(got.Paths) != 2 {
+	if got.Role != "server" || got.ActivePriorityTier != 1 || len(got.Paths) != 3 {
 		t.Fatalf("unexpected report: %+v", got)
 	}
 	if got.Paths[0].EWMARTTMs != 40.25 || got.Paths[1].Priority != 2 {
@@ -106,6 +118,16 @@ func TestAPIPathsAndPrometheusMetrics(t *testing.T) {
 	for _, want := range wantSubstrings {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\nfull output:\n%s", want, body)
+		}
+	}
+	// Unmeasured paths must not emit fake 0.000 RTT or 0 max_streams gauges.
+	for _, unwanted := range []string{
+		`backhaul_path_rtt_ms{role="server",path="unmeasured"`,
+		`backhaul_path_last_rtt_ms{role="server",path="unmeasured"`,
+		`backhaul_path_max_streams{role="server",path="unmeasured"`,
+	} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("metrics output should not contain %q\nfull output:\n%s", unwanted, body)
 		}
 	}
 }

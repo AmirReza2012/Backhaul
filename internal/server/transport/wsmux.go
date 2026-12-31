@@ -3,7 +3,9 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"runtime"
@@ -31,6 +33,7 @@ type WsMuxTransport struct {
 	cancel       context.CancelFunc
 	logger       *logrus.Logger
 	localChannel chan LocalTCPConn
+	dispatchSem  chan struct{}
 	scheduler    *pathScheduler
 	usageMonitor *web.Usage
 
@@ -57,6 +60,7 @@ type WsMuxConfig struct {
 	HeartbeatTimeout time.Duration
 	Spillover        bool
 	ScaleCooldown    time.Duration
+	DecayInterval    time.Duration
 	ChannelSize      int
 	MuxCon           int
 	MuxVersion       int
@@ -95,6 +99,15 @@ func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	}
 	if cfg.HeartbeatTimeout <= 0 {
 		cfg.HeartbeatTimeout = cfg.Heartbeat*2 + 5*time.Second
+	} else if cfg.HeartbeatTimeout <= cfg.Heartbeat {
+		adjusted := cfg.Heartbeat*2 + time.Second
+		if logger != nil {
+			logger.Warnf("heartbeat_timeout (%s) must exceed heartbeat (%s); adjusting to %s", cfg.HeartbeatTimeout, cfg.Heartbeat, adjusted)
+		}
+		cfg.HeartbeatTimeout = adjusted
+	}
+	if cfg.DecayInterval <= 0 {
+		cfg.DecayInterval = 15 * time.Second
 	}
 
 	listenAddr := strings.TrimSpace(cfg.WebAddr)
@@ -117,11 +130,12 @@ func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 		cancel:       cancel,
 		logger:       logger,
 		localChannel: make(chan LocalTCPConn, cfg.ChannelSize),
-		scheduler:    newPathScheduler(cfg.ScaleCooldown),
+		dispatchSem:  make(chan struct{}, 64),
 		usageMonitor: web.NewDataStore(listenAddr, ctx, cfg.SnifferLog, cfg.Sniffer, &cfg.TunnelStatus, logger),
 		readyCh:      make(chan struct{}),
 	}
 
+	server.scheduler = newPathScheduler(cfg.ScaleCooldown, server.updateTunnelStatus)
 	server.usageMonitor.SetPathStatusProvider(server.PathStatus)
 	return server
 }
@@ -214,6 +228,7 @@ func (s *WsMuxTransport) StartWithError() error {
 		go s.handleLoop()
 	}
 
+	go s.runDecayLoop()
 	go s.serveTunnelListener(ln, tlsCfg)
 	s.readyOnce.Do(func() { close(s.readyCh) })
 	return nil
@@ -222,6 +237,22 @@ func (s *WsMuxTransport) StartWithError() error {
 func (s *WsMuxTransport) Stop() {
 	if s.cancel != nil {
 		s.cancel()
+	}
+}
+
+func (s *WsMuxTransport) runDecayLoop() {
+	ticker := time.NewTicker(s.config.DecayInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if drained := s.scheduler.decaySurplusSessions(s.config.DecayInterval); drained > 0 {
+				s.logger.Debugf("drained %d idle surplus session(s)", drained)
+			}
+		}
 	}
 }
 
@@ -252,8 +283,9 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 	}
 
 	srv := &http.Server{
-		Addr:        s.config.BindAddr,
-		IdleTimeout: -1,
+		Addr:              s.config.BindAddr,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       -1,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.logger.Tracef("received http request from %s (%s)", r.RemoteAddr, r.URL.Path)
 
@@ -269,8 +301,10 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 				pathName = "default"
 			}
 			clientID := strings.TrimSpace(r.Header.Get(utils.HeaderClientID))
+			epoch := utils.ParseUint64Header(r.Header, utils.HeaderPathEpoch, 0)
 			priority := utils.ParsePositiveIntHeader(r.Header, utils.HeaderPathPriority, 1)
 			weight := utils.ParsePositiveIntHeader(r.Header, utils.HeaderPathWeight, 1)
+			basePool := utils.ParsePositiveIntHeader(r.Header, utils.HeaderPathBasePool, 1)
 
 			switch {
 			case r.URL.Path == "/channel":
@@ -281,7 +315,7 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 					s.logger.Errorf("path %q: failed to upgrade control connection from %s: %v", pathName, r.RemoteAddr, err)
 					return
 				}
-				s.handleControlConnection(pathName, clientID, priority, weight, conn)
+				s.handleControlConnection(pathName, clientID, epoch, priority, weight, basePool, conn)
 
 			case strings.HasPrefix(r.URL.Path, "/tunnel"):
 				conn, err := upgrader.Upgrade(w, r, nil)
@@ -289,19 +323,24 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 					s.logger.Errorf("path %q: failed to upgrade tunnel connection from %s: %v", pathName, r.RemoteAddr, err)
 					return
 				}
-				session, err := smux.Client(conn.NetConn(), s.smuxConfig)
+				rawConn := conn.NetConn()
+				if err := s.waitTunnelReady(rawConn); err != nil {
+					s.logger.Debugf("path %q: tunnel ready handshake failed from %s: %v", pathName, conn.RemoteAddr().String(), err)
+					utils.ForceClose(rawConn, conn)
+					return
+				}
+				session, err := smux.Client(rawConn, s.smuxConfig)
 				if err != nil {
 					s.logger.Errorf("path %q: failed to create mux session from %s: %v", pathName, conn.RemoteAddr().String(), err)
-					_ = conn.Close()
+					utils.ForceClose(rawConn, conn)
 					return
 				}
-				ts := s.scheduler.addSession(pathName, clientID, priority, weight, session, s.config.MuxCon)
+				ts := s.scheduler.addSession(pathName, clientID, epoch, priority, weight, basePool, rawConn, session, s.config.MuxCon)
 				if ts == nil {
-					s.logger.Debugf("path %q: discarded stale tunnel session from %s (old client_id=%s)", pathName, conn.RemoteAddr().String(), clientID)
+					s.logger.Debugf("path %q: discarded stale/closed tunnel session from %s (client_id=%s epoch=%d)", pathName, conn.RemoteAddr().String(), clientID, epoch)
 					return
 				}
-				s.updateTunnelStatus()
-				s.logger.Debugf("path %q: accepted mux session #%d from %s (priority=%d weight=%d)", pathName, ts.id, conn.RemoteAddr().String(), priority, weight)
+				s.logger.Debugf("path %q: accepted mux session #%d from %s (priority=%d weight=%d epoch=%d)", pathName, ts.id, conn.RemoteAddr().String(), priority, weight, epoch)
 
 			default:
 				http.NotFound(w, r)
@@ -326,32 +365,75 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 	<-s.ctx.Done()
 
 	s.logger.Infof("shutting down %s server on %s", s.config.Mode, ln.Addr().String())
-	s.scheduler.closeAll()
 
+	// Close listening socket first so BindAddr is released immediately for hot-reload,
+	// then mark scheduler closed and force-close all active connections/sessions.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		s.logger.Errorf("failed to gracefully shutdown websocket server: %v", err)
+	_ = srv.Shutdown(shutdownCtx)
+	s.scheduler.closeAll()
+	s.drainLocalChannel()
+}
+
+// waitTunnelReady reads the single ready byte sent by the client immediately
+// after HTTP 101 Upgrade finishes, preventing smux frames from coalescing with
+// the 101 response inside gorilla/websocket's internal bufio.Reader.
+func (s *WsMuxTransport) waitTunnelReady(rawConn net.Conn) error {
+	stopCancel := context.AfterFunc(s.ctx, func() {
+		_ = rawConn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
+	if err := rawConn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	var ready [1]byte
+	if _, err := io.ReadFull(rawConn, ready[:]); err != nil {
+		return err
+	}
+	if ready[0] != utils.TunnelReadyByte {
+		return fmt.Errorf("unexpected tunnel ready byte: 0x%x", ready[0])
+	}
+	return rawConn.SetReadDeadline(time.Time{})
+}
+
+func (s *WsMuxTransport) drainLocalChannel() {
+	for {
+		select {
+		case incoming := <-s.localChannel:
+			if incoming.conn != nil {
+				_ = incoming.conn.Close()
+			}
+		default:
+			return
+		}
 	}
 }
 
-func (s *WsMuxTransport) handleControlConnection(pathName, clientID string, priority, weight int, conn *websocket.Conn) {
+func (s *WsMuxTransport) handleControlConnection(pathName, clientID string, epoch uint64, priority, weight, basePool int, conn *websocket.Conn) {
 	pathCtx, pathCancel := context.WithCancel(s.ctx)
-	state, reqCh, oldConn, oldCancel, staleSessions := s.scheduler.registerControl(pathName, clientID, priority, weight, conn, pathCancel)
+	accepted, state, reqCh, oldConn, oldCancel, staleSessions := s.scheduler.registerControl(
+		pathName, clientID, epoch, priority, weight, basePool, conn, pathCancel,
+	)
+	if !accepted {
+		pathCancel()
+		utils.ForceClose(conn.NetConn(), conn)
+		return
+	}
 
 	if oldCancel != nil {
 		oldCancel()
 	}
 	if oldConn != nil {
-		_ = oldConn.Close()
+		go utils.ForceClose(oldConn.NetConn(), oldConn)
 	}
 	for _, stale := range staleSessions {
-		_ = stale.session.Close()
+		go stale.forceClose()
 	}
 
 	s.updateTunnelStatus()
-	s.logger.Infof("path %q: control channel established (priority=%d, weight=%d, remote=%s)",
-		pathName, priority, weight, conn.RemoteAddr().String())
+	s.logger.Infof("path %q: control channel established (priority=%d, weight=%d, epoch=%d, remote=%s)",
+		pathName, priority, weight, epoch, conn.RemoteAddr().String())
 
 	go s.runPathControlLoop(pathCtx, pathCancel, state, conn, reqCh)
 }
@@ -366,10 +448,10 @@ func (s *WsMuxTransport) runPathControlLoop(
 	var timedOut atomic.Bool
 	defer func() {
 		pathCancel()
-		_ = conn.Close()
+		utils.ForceClose(conn.NetConn(), conn)
 		evicted := s.scheduler.unregisterControl(state, conn, timedOut.Load())
 		for _, ts := range evicted {
-			_ = ts.session.Close()
+			go ts.forceClose()
 		}
 		s.updateTunnelStatus()
 		s.logger.Infof("path %q: control channel disconnected (evicted_sessions=%d)", state.name, len(evicted))
@@ -385,7 +467,8 @@ func (s *WsMuxTransport) runPathControlLoop(
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
 				if pathCtx.Err() == nil {
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					var ne net.Error
+					if errors.As(err, &ne) && ne.Timeout() {
 						timedOut.Store(true)
 					}
 					state.heartbeatErrors.Add(1)
@@ -427,13 +510,21 @@ func (s *WsMuxTransport) runPathControlLoop(
 		return conn.WriteMessage(websocket.BinaryMessage, payload)
 	}
 
+	markWriteErr := func(err error) {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			timedOut.Store(true)
+		}
+		state.heartbeatErrors.Add(1)
+	}
+
 	// Send an immediate heartbeat ping so initial RTT is measured right after connect.
 	if err := sendFrame(utils.EncodeHeartbeat(time.Now().UnixNano())); err != nil {
 		if pathCtx.Err() == nil {
-			state.heartbeatErrors.Add(1)
+			markWriteErr(err)
 			s.logger.Warnf("path %q: failed to send initial heartbeat: %v", state.name, err)
 		}
-		_ = conn.Close()
+		utils.ForceClose(conn.NetConn(), conn)
 		<-readerDone
 		return
 	}
@@ -446,7 +537,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 		case <-pathCtx.Done():
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			_ = conn.WriteMessage(websocket.BinaryMessage, []byte{utils.SG_Closed})
-			_ = conn.Close()
+			utils.ForceClose(conn.NetConn(), conn)
 			<-readerDone
 			return
 
@@ -456,10 +547,10 @@ func (s *WsMuxTransport) runPathControlLoop(
 		case <-reqCh:
 			if err := sendFrame([]byte{utils.SG_Chan}); err != nil {
 				if pathCtx.Err() == nil {
-					state.heartbeatErrors.Add(1)
+					markWriteErr(err)
 					s.logger.Warnf("path %q: failed to request new tunnel session: %v", state.name, err)
 				}
-				_ = conn.Close()
+				utils.ForceClose(conn.NetConn(), conn)
 				<-readerDone
 				return
 			}
@@ -467,10 +558,10 @@ func (s *WsMuxTransport) runPathControlLoop(
 		case <-ticker.C:
 			if err := sendFrame(utils.EncodeHeartbeat(time.Now().UnixNano())); err != nil {
 				if pathCtx.Err() == nil {
-					state.heartbeatErrors.Add(1)
+					markWriteErr(err)
 					s.logger.Warnf("path %q: failed to send heartbeat: %v", state.name, err)
 				}
-				_ = conn.Close()
+				utils.ForceClose(conn.NetConn(), conn)
 				<-readerDone
 				return
 			}
@@ -611,6 +702,9 @@ func (s *WsMuxTransport) acceptLocalConn(listener net.Listener, remoteAddr strin
 		}
 
 		select {
+		case <-s.ctx.Done():
+			_ = conn.Close()
+			return
 		case s.localChannel <- LocalTCPConn{conn: conn, remoteAddr: remoteAddr, timeCreated: time.Now().UnixMilli()}:
 			s.logger.Debugf("accepted incoming TCP connection from %s", tcpConn.RemoteAddr().String())
 		default:
@@ -636,21 +730,34 @@ func (s *WsMuxTransport) handleLoop() {
 	for {
 		select {
 		case <-s.ctx.Done():
+			s.drainLocalChannel()
 			return
 		case incomingConn := <-s.localChannel:
-			s.dispatchConn(incomingConn)
+			select {
+			case <-s.ctx.Done():
+				_ = incomingConn.conn.Close()
+				s.drainLocalChannel()
+				return
+			case s.dispatchSem <- struct{}{}:
+				go func(lc LocalTCPConn) {
+					defer func() { <-s.dispatchSem }()
+					s.dispatchConn(lc)
+				}(incomingConn)
+			}
 		}
 	}
 }
 
 func (s *WsMuxTransport) dispatchConn(incomingConn LocalTCPConn) {
 	const (
-		maxWait         = 3000 * time.Millisecond
-		maxOpenAttempts = 6
+		maxWait           = 3000 * time.Millisecond
+		maxFailsPerPath   = 2
+		sendTargetTimeout = 2 * time.Second
 	)
 
 	deadline := time.UnixMilli(incomingConn.timeCreated).Add(maxWait)
-	openAttempts := 0
+	pathFails := make(map[string]int)
+	excludePaths := make(map[string]struct{})
 
 	for {
 		if s.ctx.Err() != nil {
@@ -663,7 +770,7 @@ func (s *WsMuxTransport) dispatchConn(incomingConn LocalTCPConn) {
 			return
 		}
 
-		ts, scaleTargets, res := s.scheduler.acquireSession(s.config.Spillover)
+		ts, scaleTargets, res := s.scheduler.acquireSession(s.config.Spillover, excludePaths)
 		triggerScaleChannels(scaleTargets)
 
 		if res != acquireOK {
@@ -688,33 +795,29 @@ func (s *WsMuxTransport) dispatchConn(incomingConn LocalTCPConn) {
 			continue
 		}
 
-		openAttempts++
 		stream, err := ts.session.OpenStream()
 		if err != nil {
-			ts.activeStreams.Add(-1)
+			ts.releaseStream()
 			s.logger.Debugf("path %q: failed to open stream on session #%d: %v", ts.pathName, ts.id, err)
-			if reqCh := s.scheduler.markSessionFailed(ts); reqCh != nil {
-				triggerScaleChannels([]chan struct{}{reqCh})
-			}
-			s.updateTunnelStatus()
-			if openAttempts >= maxOpenAttempts {
-				_ = incomingConn.conn.Close()
-				return
+			s.scheduler.markSessionFailed(ts)
+			pathFails[ts.pathName]++
+			if pathFails[ts.pathName] >= maxFailsPerPath {
+				excludePaths[ts.pathName] = struct{}{}
 			}
 			continue
 		}
 
-		if err := utils.SendBinaryString(stream, incomingConn.remoteAddr); err != nil {
+		_ = stream.SetWriteDeadline(time.Now().Add(sendTargetTimeout))
+		sendErr := utils.SendBinaryString(stream, incomingConn.remoteAddr)
+		_ = stream.SetWriteDeadline(time.Time{})
+		if sendErr != nil {
 			_ = stream.Close()
-			ts.activeStreams.Add(-1)
-			s.logger.Debugf("path %q: failed to send target address on session #%d: %v", ts.pathName, ts.id, err)
-			if reqCh := s.scheduler.markSessionFailed(ts); reqCh != nil {
-				triggerScaleChannels([]chan struct{}{reqCh})
-			}
-			s.updateTunnelStatus()
-			if openAttempts >= maxOpenAttempts {
-				_ = incomingConn.conn.Close()
-				return
+			ts.releaseStream()
+			s.logger.Debugf("path %q: failed to send target address on session #%d: %v", ts.pathName, ts.id, sendErr)
+			s.scheduler.markSessionFailed(ts)
+			pathFails[ts.pathName]++
+			if pathFails[ts.pathName] >= maxFailsPerPath {
+				excludePaths[ts.pathName] = struct{}{}
 			}
 			continue
 		}
@@ -728,7 +831,7 @@ func (s *WsMuxTransport) dispatchConn(incomingConn LocalTCPConn) {
 
 		go func(sess *trackedSession, st *smux.Stream, lc net.Conn, port int) {
 			defer func() {
-				sess.activeStreams.Add(-1)
+				sess.releaseStream()
 				s.scheduler.notifyCapacity()
 			}()
 			handlers.TCPConnectionHandler(s.ctx, s.config.ProxyProtocol, lc, st, s.logger, s.usageMonitor, port, s.config.Sniffer)

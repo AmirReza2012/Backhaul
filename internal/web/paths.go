@@ -21,6 +21,7 @@ type PathSnapshot struct {
 	TargetPool         int     `json:"target_pool,omitempty"`
 	ActiveStreams      int     `json:"active_streams"`
 	MaxStreams         int     `json:"max_streams,omitempty"`
+	HasRTT             bool    `json:"has_rtt"`
 	LastRTTMs          float64 `json:"last_rtt_ms"`
 	EWMARTTMs          float64 `json:"ewma_rtt_ms"`
 	LastHeartbeatAgeMs int64   `json:"last_heartbeat_age_ms"`
@@ -98,6 +99,9 @@ func WritePrometheusMetrics(w io.Writer, report PathStatusReport) {
 	fmt.Fprintln(w, "# HELP backhaul_path_max_streams Configured stream capacity across live sessions on this path.")
 	fmt.Fprintln(w, "# TYPE backhaul_path_max_streams gauge")
 	for _, p := range report.Paths {
+		if p.MaxStreams <= 0 {
+			continue
+		}
 		fmt.Fprintf(w, "backhaul_path_max_streams{role=\"%s\",path=\"%s\",priority=\"%d\"} %d\n",
 			escapedRole, escapePromLabel(p.Name), p.Priority, p.MaxStreams)
 	}
@@ -105,6 +109,9 @@ func WritePrometheusMetrics(w io.Writer, report PathStatusReport) {
 	fmt.Fprintln(w, "# HELP backhaul_path_rtt_ms EWMA control-channel heartbeat RTT in milliseconds.")
 	fmt.Fprintln(w, "# TYPE backhaul_path_rtt_ms gauge")
 	for _, p := range report.Paths {
+		if !p.HasRTT {
+			continue
+		}
 		fmt.Fprintf(w, "backhaul_path_rtt_ms{role=\"%s\",path=\"%s\",priority=\"%d\"} %.3f\n",
 			escapedRole, escapePromLabel(p.Name), p.Priority, p.EWMARTTMs)
 	}
@@ -112,6 +119,9 @@ func WritePrometheusMetrics(w io.Writer, report PathStatusReport) {
 	fmt.Fprintln(w, "# HELP backhaul_path_last_rtt_ms Most recent control-channel heartbeat RTT in milliseconds.")
 	fmt.Fprintln(w, "# TYPE backhaul_path_last_rtt_ms gauge")
 	for _, p := range report.Paths {
+		if !p.HasRTT {
+			continue
+		}
 		fmt.Fprintf(w, "backhaul_path_last_rtt_ms{role=\"%s\",path=\"%s\",priority=\"%d\"} %.3f\n",
 			escapedRole, escapePromLabel(p.Name), p.Priority, p.LastRTTMs)
 	}
