@@ -624,14 +624,22 @@ To start using the solution, you'll need to configure both server and client com
 
 When `web_addr` (or `web_port`) is configured on `wsmux`/`wssmux`, both server and client expose:
 
-* **`GET /api/paths`** — JSON report containing `role`, `active_priority_tier`, and per-path health, active sessions/streams, heartbeat age, EWMA/last RTT (server), and error counters.
-* **`GET /metrics`** — Prometheus text exposition (`0.0.4`), ready to scrape with Prometheus or `vmagent`:
+* **`GET /`** — Built-in web dashboard showing system stats, port usage (or `"Sniffer disabled"` when `sniffer = false`), and a live **Tunnel Paths & Session Health** table (expand any path row to inspect per-session `TCP_INFO`, stream counts, stall strikes, and cooldown state; loopback-proxied servers display a clear indicator to check the client for WAN `TCP_INFO`).
+* **`GET /api/paths`** — JSON report containing `role`, `active_priority_tier`, and per-path:
+  * Connectivity & capacity: `state`, `up`, `control_up`, `active_sessions`, `target_pool`, `active_streams`, `max_streams`, `total_streams`
+  * Session health breakdown & counters: `healthy_sessions`, `cooldown_sessions`, `suspect_sessions`, `degraded_sessions`, `stalled_streams`, `stall_evictions`, `tcp_evictions`, plus `dial_errors`, `open_errors`, `heartbeat_errors`
+  * Control heartbeat latency: `has_rtt`, `ewma_rtt_ms`, `last_rtt_ms`, `last_heartbeat_age_ms`
+  * Per-path WAN `TCP_INFO` aggregates (Linux, excluding loopback-proxied sockets): `has_tcp_info`, `tcp_loopback_only`, `tcp_cwnd_median`, `tcp_cwnd_min`, `tcp_rtt_ms_median`, `tcp_rtt_ms_max`, `tcp_rto_ms_max`, `tcp_unacked_sum`, `tcp_retrans_sum`, `tcp_total_retrans_sum`, `tcp_lost_sum`, `tcp_max_backoff`
+  * Per-session details (`sessions[]`, JSON only): `#id`, `health` (`healthy`/`suspect`/`cooldown`/`degraded`), `active_streams`/`max_streams`, `consecutive_stalls`, `suspect_streams`, `cooldown_remaining_ms`, and per-socket `TCP_INFO` (`cwnd`, `rtt_ms`, `rto_ms`, `unacked`, `retrans`, `total_retrans`, `lost`, `backoff`, `retransmits`, `loopback`)
+* **`GET /metrics`** — Low-cardinality Prometheus text exposition (`0.0.4`, no per-session labels), ready to scrape with Prometheus or `vmagent`:
   * `backhaul_active_priority_tier{role}` (`0` if all paths are down; alert on `> 1` for failover)
   * `backhaul_path_up{role,path,priority}` (`1`/`0`) and `backhaul_path_control_up{role,path,priority}`
-  * `backhaul_path_sessions{role,path,priority}`, `backhaul_path_streams{role,path,priority}`, `backhaul_path_max_streams{role,path,priority}`
-  * `backhaul_path_rtt_ms{role,path,priority}` (EWMA) and `backhaul_path_last_rtt_ms{role,path,priority}`
-  * `backhaul_path_last_heartbeat_age_ms{role,path,priority}`
-  * `backhaul_path_streams_total{role,path,priority}` and `backhaul_path_errors_total{role,path,priority,type}` (`dial`, `open`, `heartbeat`)
+  * `backhaul_path_sessions{role,path,priority}`, `backhaul_path_healthy_sessions`, `backhaul_path_cooldown_sessions`, `backhaul_path_suspect_sessions`, `backhaul_path_degraded_sessions`
+  * `backhaul_path_streams{role,path,priority}`, `backhaul_path_max_streams{role,path,priority}`
+  * `backhaul_path_rtt_ms{role,path,priority}` (EWMA), `backhaul_path_last_rtt_ms{role,path,priority}`, `backhaul_path_last_heartbeat_age_ms{role,path,priority}`
+  * `backhaul_path_streams_total{role,path,priority}`, `backhaul_path_stalled_streams_total{role,path,priority}`
+  * `backhaul_path_evictions_total{role,path,priority,reason}` (`stall`, `tcp_info`) and `backhaul_path_errors_total{role,path,priority,type}` (`dial`, `open`, `heartbeat`)
+  * WAN `TCP_INFO` gauges (emitted only when `has_tcp_info = true`, omitting loopback-only and non-Linux paths): `backhaul_path_tcp_cwnd_median`, `backhaul_path_tcp_cwnd_min`, `backhaul_path_tcp_rtt_ms_median`, `backhaul_path_tcp_rtt_ms_max`, `backhaul_path_tcp_rto_ms_max`, `backhaul_path_tcp_unacked`, `backhaul_path_tcp_retrans`, `backhaul_path_tcp_total_retrans`, `backhaul_path_tcp_lost`, `backhaul_path_tcp_backoff_max`
 
 
 

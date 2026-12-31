@@ -27,50 +27,61 @@ import (
 )
 
 type WsMuxTransport struct {
-	config       *WsMuxConfig
-	smuxConfig   *smux.Config
-	parentctx    context.Context
-	ctx          context.Context
-	cancel       context.CancelFunc
-	logger       *logrus.Logger
-	usageMonitor *web.Usage
-	clientID     string
-	workers      []*clientPathWorker
+	config                *WsMuxConfig
+	smuxConfig            *smux.Config
+	parentctx             context.Context
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	logger                *logrus.Logger
+	usageMonitor          *web.Usage
+	clientID              string
+	workers               []*clientPathWorker
+	nextSessionID         atomic.Uint64
+	tcpProbe              func(net.Conn) network.TCPHealthInfo
+	tcpDegradedEvictTicks int32
 }
 
 type WsMuxConfig struct {
-	RemoteAddr        string
-	Token             string
-	SnifferLog        string
-	TunnelStatus      string
-	Nodelay           bool
-	Sniffer           bool
-	KeepAlive         time.Duration
-	RetryInterval     time.Duration
-	MaxRetryInterval  time.Duration
-	DialTimeOut       time.Duration
-	ReplenishInterval time.Duration
-	MuxVersion        int
-	MaxFrameSize      int
-	MaxReceiveBuffer  int
-	MaxStreamBuffer   int
-	ConnPoolSize      int
-	WebPort           int
-	WebAddr           string
-	Mode              config.TransportType
-	AggressivePool    bool
-	EdgeIP            string
-	BindIface         string
-	Paths             []config.ClientPathConfig
+	RemoteAddr          string
+	Token               string
+	SnifferLog          string
+	TunnelStatus        string
+	Nodelay             bool
+	Sniffer             bool
+	KeepAlive           time.Duration
+	RetryInterval       time.Duration
+	MaxRetryInterval    time.Duration
+	DialTimeOut         time.Duration
+	ReplenishInterval   time.Duration
+	HealthProbeInterval time.Duration
+	MuxVersion          int
+	MaxFrameSize        int
+	MaxReceiveBuffer    int
+	MaxStreamBuffer     int
+	ConnPoolSize        int
+	WebPort             int
+	WebAddr             string
+	Mode                config.TransportType
+	AggressivePool      bool
+	EdgeIP              string
+	BindIface           string
+	Paths               []config.ClientPathConfig
 }
 
 type clientSessionEntry struct {
-	session *smux.Session
-	rawConn net.Conn
-	wsConn  *websocket.Conn
+	id               uint64
+	session          *smux.Session
+	rawConn          net.Conn
+	wsConn           *websocket.Conn
+	activeStreams    atomic.Int32
+	closed           atomic.Bool
+	tcpDegraded      atomic.Bool
+	tcpDegradedTicks atomic.Int32
+	lastTCPInfo      atomic.Pointer[network.TCPHealthInfo]
 }
 
 func (e *clientSessionEntry) forceClose() {
+	e.closed.Store(true)
 	utils.ForceClose(e.rawConn, e.session)
 	if e.wsConn != nil {
 		_ = e.wsConn.Close()
@@ -89,6 +100,7 @@ type clientPathWorker struct {
 	totalStreams    atomic.Uint64
 	dialErrors      atomic.Uint64
 	heartbeatErrors atomic.Uint64
+	tcpEvictions    atomic.Uint64
 	lastHeartbeatNs atomic.Int64
 
 	replenishCh chan struct{}
@@ -192,6 +204,9 @@ func NewWSMuxClient(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	if cfg.ReplenishInterval <= 0 {
 		cfg.ReplenishInterval = 1 * time.Second
 	}
+	if cfg.HealthProbeInterval <= 0 {
+		cfg.HealthProbeInterval = 2 * time.Second
+	}
 	if cfg.MaxFrameSize <= 0 {
 		cfg.MaxFrameSize = 32768
 	}
@@ -214,13 +229,15 @@ func NewWSMuxClient(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 			MaxReceiveBuffer:  cfg.MaxReceiveBuffer,
 			MaxStreamBuffer:   cfg.MaxStreamBuffer,
 		},
-		config:       cfg,
-		parentctx:    parentCtx,
-		ctx:          ctx,
-		cancel:       cancel,
-		logger:       logger,
-		usageMonitor: web.NewDataStore(listenAddr, ctx, cfg.SnifferLog, cfg.Sniffer, &cfg.TunnelStatus, logger),
-		clientID:     generateClientID(),
+		config:                cfg,
+		parentctx:             parentCtx,
+		ctx:                   ctx,
+		cancel:                cancel,
+		logger:                logger,
+		usageMonitor:          web.NewDataStore(listenAddr, ctx, cfg.SnifferLog, cfg.Sniffer, &cfg.TunnelStatus, logger),
+		clientID:              generateClientID(),
+		tcpProbe:              network.ProbeTCPHealth,
+		tcpDegradedEvictTicks: 3,
 	}
 
 	paths := normalizeClientPaths(cfg)
@@ -261,9 +278,164 @@ func (c *WsMuxTransport) Start() {
 
 	c.updateTunnelStatus()
 
+	go c.runHealthProbeLoop()
+
 	for _, w := range c.workers {
 		go w.run()
 	}
+}
+
+func (c *WsMuxTransport) runHealthProbeLoop() {
+	ticker := time.NewTicker(c.config.HealthProbeInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+			c.probeSessionsHealth()
+		}
+	}
+}
+
+type clientEvictedSession struct {
+	sessionID uint64
+	pathName  string
+	level     network.TCPHealthLevel
+	info      network.TCPHealthInfo
+}
+
+// probeSessionsHealth inspects live WAN tunnel sockets via TCP_INFO on Linux
+// (no-op elsewhere), updating cached snapshots and conservatively evicting
+// severely wedged sockets or persistently degraded outliers when healthy
+// sibling sessions exist on the same path.
+func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
+	if c.tcpProbe == nil {
+		return nil
+	}
+
+	var (
+		victims []*clientSessionEntry
+		evicted []clientEvictedSession
+	)
+
+	for _, w := range c.workers {
+		w.sessMu.Lock()
+		live := make([]*clientSessionEntry, 0, len(w.sessions))
+		for _, entry := range w.sessions {
+			if entry.closed.Load() {
+				continue
+			}
+			live = append(live, entry)
+		}
+		w.sessMu.Unlock()
+
+		if len(live) == 0 {
+			continue
+		}
+
+		type outcome struct {
+			info  network.TCPHealthInfo
+			level network.TCPHealthLevel
+		}
+		outcomes := make(map[*clientSessionEntry]outcome, len(live))
+		for _, entry := range live {
+			if entry.closed.Load() {
+				continue
+			}
+			info := c.tcpProbe(entry.rawConn)
+			if !info.Supported {
+				continue
+			}
+			infoCopy := info
+			entry.lastTCPInfo.Store(&infoCopy)
+			outcomes[entry] = outcome{
+				info:  info,
+				level: network.ClassifyTCPHealth(info),
+			}
+		}
+		if len(outcomes) == 0 {
+			continue
+		}
+
+		healthyCount := 0
+		for _, entry := range live {
+			if entry.closed.Load() {
+				continue
+			}
+			if out, ok := outcomes[entry]; ok {
+				if out.level == network.TCPHealthHealthy {
+					healthyCount++
+				}
+			} else if !entry.tcpDegraded.Load() {
+				healthyCount++
+			}
+		}
+
+		var workerVictims []*clientSessionEntry
+		for _, entry := range live {
+			out, ok := outcomes[entry]
+			if !ok {
+				continue
+			}
+
+			switch out.level {
+			case network.TCPHealthHealthy:
+				entry.tcpDegraded.Store(false)
+				entry.tcpDegradedTicks.Store(0)
+
+			case network.TCPHealthDegraded:
+				entry.tcpDegraded.Store(true)
+				ticks := entry.tcpDegradedTicks.Add(1)
+				if ticks >= c.tcpDegradedEvictTicks && healthyCount > 0 {
+					if entry.closed.CompareAndSwap(false, true) {
+						w.tcpEvictions.Add(1)
+						workerVictims = append(workerVictims, entry)
+						evicted = append(evicted, clientEvictedSession{
+							sessionID: entry.id,
+							pathName:  w.path.Name,
+							level:     out.level,
+							info:      out.info,
+						})
+					}
+				}
+
+			case network.TCPHealthSevere:
+				entry.tcpDegraded.Store(true)
+				if entry.closed.CompareAndSwap(false, true) {
+					w.tcpEvictions.Add(1)
+					workerVictims = append(workerVictims, entry)
+					evicted = append(evicted, clientEvictedSession{
+						sessionID: entry.id,
+						pathName:  w.path.Name,
+						level:     out.level,
+						info:      out.info,
+					})
+				}
+			}
+		}
+
+		if len(workerVictims) > 0 {
+			w.sessMu.Lock()
+			for _, v := range workerVictims {
+				delete(w.sessions, v.session)
+			}
+			w.sessMu.Unlock()
+			victims = append(victims, workerVictims...)
+		}
+	}
+
+	for _, v := range victims {
+		go v.forceClose()
+	}
+	for _, ev := range evicted {
+		if c.logger != nil {
+			c.logger.Warnf("path %q: evicting degraded client TCP session #%d (rto=%s, rtt=%s, cwnd=%d, unacked=%d, retrans=%d, total_retrans=%d, lost=%d, backoff=%d, retransmits=%d)",
+				ev.pathName, ev.sessionID, ev.info.RTO, ev.info.RTT, ev.info.SndCwnd, ev.info.Unacked, ev.info.Retrans, ev.info.TotalRetrans, ev.info.Lost, ev.info.Backoff, ev.info.Retransmits)
+		}
+	}
+	return evicted
 }
 
 func (c *WsMuxTransport) Stop() {
@@ -294,7 +466,57 @@ func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
 
 	for _, w := range c.workers {
 		controlUp := w.controlUp.Load()
-		sessions := int(w.activeSessions.Load())
+
+		w.sessMu.Lock()
+		live := make([]*clientSessionEntry, 0, len(w.sessions))
+		for _, entry := range w.sessions {
+			if entry.closed.Load() {
+				continue
+			}
+			live = append(live, entry)
+		}
+		w.sessMu.Unlock()
+
+		sessionSnaps := make([]web.SessionSnapshot, 0, len(live))
+		for _, entry := range live {
+			info := entry.lastTCPInfo.Load()
+			if info == nil && c.tcpProbe != nil && !entry.closed.Load() {
+				probed := c.tcpProbe(entry.rawConn)
+				if probed.Supported {
+					info = &probed
+					entry.lastTCPInfo.Store(info)
+				}
+			}
+
+			health := "healthy"
+			tcpDeg := entry.tcpDegraded.Load()
+			if tcpDeg {
+				health = "degraded"
+			}
+
+			ss := web.SessionSnapshot{
+				ID:            entry.id,
+				ActiveStreams: int(entry.activeStreams.Load()),
+				Health:        health,
+				TCPDegraded:   tcpDeg,
+			}
+			if info != nil && info.Supported {
+				ss.HasTCPInfo = true
+				ss.Loopback = info.Loopback
+				ss.Cwnd = info.SndCwnd
+				ss.RTTMs = float64(info.RTT.Microseconds()) / 1000.0
+				ss.RTOMs = float64(info.RTO.Microseconds()) / 1000.0
+				ss.Unacked = info.Unacked
+				ss.Retrans = info.Retrans
+				ss.TotalRetrans = info.TotalRetrans
+				ss.Lost = info.Lost
+				ss.Backoff = info.Backoff
+				ss.Retransmits = info.Retransmits
+			}
+			sessionSnaps = append(sessionSnaps, ss)
+		}
+
+		sessions := len(sessionSnaps)
 		up := controlUp && sessions > 0
 
 		state := "down"
@@ -315,7 +537,7 @@ func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
 			}
 		}
 
-		snapshots = append(snapshots, web.PathSnapshot{
+		snap := web.PathSnapshot{
 			Name:               w.path.Name,
 			Priority:           w.path.Priority,
 			Weight:             w.path.Weight,
@@ -332,7 +554,11 @@ func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
 			TotalStreams:       w.totalStreams.Load(),
 			DialErrors:         w.dialErrors.Load(),
 			HeartbeatErrors:    w.heartbeatErrors.Load(),
-		})
+			TCPEvictions:       w.tcpEvictions.Load(),
+			Sessions:           sessionSnaps,
+		}
+		web.SummarizeSessions(&snap)
+		snapshots = append(snapshots, snap)
 	}
 
 	sort.Slice(snapshots, func(i, j int) bool {
@@ -817,6 +1043,7 @@ func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch u
 	w.resetSessionDialBackoff()
 
 	entry := &clientSessionEntry{
+		id:      w.parent.nextSessionID.Add(1),
 		session: session,
 		rawConn: rawConn,
 		wsConn:  tunnelWSConn,
@@ -861,12 +1088,14 @@ func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch u
 			continue
 		}
 
+		entry.activeStreams.Add(1)
 		w.activeStreams.Add(1)
 		w.totalStreams.Add(1)
-		go func(st *smux.Stream, target string) {
+		go func(e *clientSessionEntry, st *smux.Stream, target string) {
+			defer e.activeStreams.Add(-1)
 			defer w.activeStreams.Add(-1)
 			w.parent.localDialer(st, target)
-		}(stream, remoteAddr)
+		}(entry, stream, remoteAddr)
 	}
 }
 

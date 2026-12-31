@@ -1,19 +1,12 @@
 package transport
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"math/big"
 	"net"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/musix/backhaul/internal/utils/network"
 	"github.com/xtaci/smux"
 )
 
@@ -55,166 +48,9 @@ func registerTestPath(sc *pathScheduler, name string, priority, weight, basePool
 	return reqCh
 }
 
-func TestClassifyTCPHealth(t *testing.T) {
-	tests := []struct {
-		name string
-		info tcpHealthInfo
-		want tcpHealthLevel
-	}{
-		{
-			name: "unsupported platform is healthy",
-			info: tcpHealthInfo{Supported: false},
-			want: tcpHealthHealthy,
-		},
-		{
-			name: "non-established socket is severe",
-			info: tcpHealthInfo{Supported: true, Established: false},
-			want: tcpHealthSevere,
-		},
-		{
-			name: "normal idle socket",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 200 * time.Millisecond, RTT: 40 * time.Millisecond, SndCwnd: 10},
-			want: tcpHealthHealthy,
-		},
-		{
-			name: "healthy high-latency WAN link",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 3 * time.Second, RTT: 900 * time.Millisecond, SndCwnd: 10, Unacked: 4},
-			want: tcpHealthHealthy,
-		},
-		{
-			name: "active single RTO backoff is degraded",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 1200 * time.Millisecond, SndCwnd: 10, Unacked: 2, Backoff: 1},
-			want: tcpHealthDegraded,
-		},
-		{
-			name: "high RTO with active retransmissions is degraded",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 2800 * time.Millisecond, SndCwnd: 8, Unacked: 2, Retrans: 1},
-			want: tcpHealthDegraded,
-		},
-		{
-			name: "idle shaped flow with collapsed cwnd and multi-second RTO is degraded",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 3200 * time.Millisecond, RTT: 1400 * time.Millisecond, SndCwnd: 2, Unacked: 0},
-			want: tcpHealthDegraded,
-		},
-		{
-			name: "deep RTO backoff is severe",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 6 * time.Second, SndCwnd: 2, Unacked: 1, Backoff: 3},
-			want: tcpHealthSevere,
-		},
-		{
-			name: "consecutive RTO retransmits is severe",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 4 * time.Second, SndCwnd: 4, Unacked: 1, Retransmits: 3},
-			want: tcpHealthSevere,
-		},
-		{
-			name: "high RTO collapsed cwnd with active loss is severe",
-			info: tcpHealthInfo{Supported: true, Established: true, RTO: 4500 * time.Millisecond, SndCwnd: 3, Unacked: 2, Lost: 1},
-			want: tcpHealthSevere,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyTCPHealth(tc.info); got != tc.want {
-				t.Fatalf("classifyTCPHealth(%+v) = %v, want %v", tc.info, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestProbeTCPHealthLiveTCPAndTLS(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("TCP_INFO probe is Linux-specific")
-	}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err == nil {
-			accepted <- c
-		}
-	}()
-
-	clientConn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer clientConn.Close()
-	serverConn := <-accepted
-	defer serverConn.Close()
-
-	rawInfo := probeTCPHealth(serverConn)
-	if !rawInfo.Supported || !rawInfo.Established {
-		t.Fatalf("expected supported established TCP_INFO on raw *net.TCPConn, got %+v", rawInfo)
-	}
-	if level := classifyTCPHealth(rawInfo); level != tcpHealthHealthy {
-		t.Fatalf("expected loopback TCP socket to classify healthy, got %v (%+v)", level, rawInfo)
-	}
-
-	// Verify *tls.Conn unwrapping (wssmux path).
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
-	if err != nil {
-		t.Fatalf("CreateCertificate: %v", err)
-	}
-	tlsCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
-
-	tlsLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{tlsCert}})
-	if err != nil {
-		t.Fatalf("tls.Listen: %v", err)
-	}
-	defer tlsLn.Close()
-
-	tlsAccepted := make(chan net.Conn, 1)
-	go func() {
-		c, err := tlsLn.Accept()
-		if err != nil {
-			return
-		}
-		if tc, ok := c.(*tls.Conn); ok {
-			_ = tc.Handshake()
-		}
-		tlsAccepted <- c
-	}()
-
-	tlsClient, err := tls.Dial("tcp", tlsLn.Addr().String(), &tls.Config{InsecureSkipVerify: true})
-	if err != nil {
-		t.Fatalf("tls.Dial: %v", err)
-	}
-	defer tlsClient.Close()
-	tlsServer := <-tlsAccepted
-	defer tlsServer.Close()
-
-	tlsInfo := probeTCPHealth(tlsServer)
-	if !tlsInfo.Supported || !tlsInfo.Established {
-		t.Fatalf("expected supported established TCP_INFO through *tls.Conn, got %+v", tlsInfo)
-	}
-	if level := classifyTCPHealth(tlsInfo); level != tcpHealthHealthy {
-		t.Fatalf("expected loopback TLS socket to classify healthy, got %v (%+v)", level, tlsInfo)
-	}
-}
-
 func TestAcquireSessionRoundRobinAvoidsBlackholeMagnet(t *testing.T) {
 	sc := newPathSchedulerWithOptions(schedulerOptions{
-		tcpProbe: func(net.Conn) tcpHealthInfo { return tcpHealthInfo{} },
+		tcpProbe: func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
 	})
 	defer sc.closeAll()
 
@@ -254,7 +90,7 @@ func TestAcquireSessionRoundRobinAvoidsBlackholeMagnet(t *testing.T) {
 func TestAcquireSessionSkipsPenalizedAndPrefersHealthyPaths(t *testing.T) {
 	sc := newPathSchedulerWithOptions(schedulerOptions{
 		scaleCooldown: 1 * time.Millisecond,
-		tcpProbe:      func(net.Conn) tcpHealthInfo { return tcpHealthInfo{} },
+		tcpProbe:      func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
 	})
 	defer sc.closeAll()
 
@@ -324,13 +160,13 @@ func TestAcquireSessionSkipsPenalizedAndPrefersHealthyPaths(t *testing.T) {
 func TestRecordSessionStallCooldownRecoveryAndEviction(t *testing.T) {
 	var (
 		mu       sync.Mutex
-		probeMap = make(map[net.Conn]tcpHealthInfo)
+		probeMap = make(map[net.Conn]network.TCPHealthInfo)
 	)
 	sc := newPathSchedulerWithOptions(schedulerOptions{
 		scaleCooldown:        1 * time.Millisecond,
 		stallCooldown:        200 * time.Millisecond,
 		maxStallsBeforeEvict: 2,
-		tcpProbe: func(c net.Conn) tcpHealthInfo {
+		tcpProbe: func(c net.Conn) network.TCPHealthInfo {
 			mu.Lock()
 			defer mu.Unlock()
 			return probeMap[c]
@@ -384,7 +220,7 @@ func TestRecordSessionStallCooldownRecoveryAndEviction(t *testing.T) {
 	// First stall corroborated by degraded TCP_INFO evicts ts1 immediately and queues scale-up
 	// since p1 now has 0 live sessions left.
 	mu.Lock()
-	probeMap[r1] = tcpHealthInfo{Supported: true, Established: true, RTO: 3500 * time.Millisecond, SndCwnd: 2}
+	probeMap[r1] = network.TCPHealthInfo{Supported: true, Established: true, RTO: 3500 * time.Millisecond, SndCwnd: 2}
 	mu.Unlock()
 
 	rCorrob := sc.recordSessionStall(ts1, after.Add(2*time.Second), after.Add(2*time.Second).UnixNano())
@@ -394,17 +230,25 @@ func TestRecordSessionStallCooldownRecoveryAndEviction(t *testing.T) {
 	if len(rCorrob.scaleTargets) == 0 {
 		t.Fatalf("expected scale-up request when evicting the last session on a path")
 	}
+
+	rep := sc.snapshot()
+	if len(rep.Paths) != 1 {
+		t.Fatalf("expected 1 path in snapshot, got %+v", rep.Paths)
+	}
+	if rep.Paths[0].StalledStreams != 4 || rep.Paths[0].StallEvictions != 2 || rep.Paths[0].TCPEvictions != 0 {
+		t.Fatalf("unexpected stall/eviction counters: %+v", rep.Paths[0])
+	}
 }
 
 func TestProbeSessionsHealthEvictionPolicy(t *testing.T) {
 	var (
 		mu       sync.Mutex
-		probeMap = make(map[net.Conn]tcpHealthInfo)
+		probeMap = make(map[net.Conn]network.TCPHealthInfo)
 	)
 	sc := newPathSchedulerWithOptions(schedulerOptions{
 		scaleCooldown:         1 * time.Millisecond,
 		tcpDegradedEvictTicks: 3,
-		tcpProbe: func(c net.Conn) tcpHealthInfo {
+		tcpProbe: func(c net.Conn) network.TCPHealthInfo {
 			mu.Lock()
 			defer mu.Unlock()
 			return probeMap[c]
@@ -424,9 +268,9 @@ func TestProbeSessionsHealthEvictionPolicy(t *testing.T) {
 	ts1 := sc.addSession("p1", "test-client", 1, 1, 1, 3, r1, s1, 16)
 	ts2 := sc.addSession("p1", "test-client", 1, 1, 1, 3, r2, s2, 16)
 
-	healthyInfo := tcpHealthInfo{Supported: true, Established: true, RTO: 250 * time.Millisecond, SndCwnd: 10}
-	degradedInfo := tcpHealthInfo{Supported: true, Established: true, RTO: 3200 * time.Millisecond, SndCwnd: 2}
-	severeInfo := tcpHealthInfo{Supported: true, Established: true, RTO: 5 * time.Second, SndCwnd: 2, Unacked: 2, Backoff: 3}
+	healthyInfo := network.TCPHealthInfo{Supported: true, Established: true, RTO: 250 * time.Millisecond, SndCwnd: 10}
+	degradedInfo := network.TCPHealthInfo{Supported: true, Established: true, RTO: 3200 * time.Millisecond, SndCwnd: 2}
+	severeInfo := network.TCPHealthInfo{Supported: true, Established: true, RTO: 5 * time.Second, SndCwnd: 2, Unacked: 2, Backoff: 3}
 
 	mu.Lock()
 	probeMap[r0] = severeInfo
@@ -490,5 +334,95 @@ func TestProbeSessionsHealthEvictionPolicy(t *testing.T) {
 	}
 	if len(scaleTargets) == 0 {
 		t.Fatalf("expected scale-up request when evicting the last session on a path")
+	}
+
+	rep := sc.snapshot()
+	if rep.Paths[0].TCPEvictions != 3 {
+		t.Fatalf("expected TCPEvictions=3, got %d", rep.Paths[0].TCPEvictions)
+	}
+}
+
+func TestSchedulerSnapshotHealthCountsAndLoopbackExclusion(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		probeMap = make(map[net.Conn]network.TCPHealthInfo)
+	)
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		tcpProbe: func(c net.Conn) network.TCPHealthInfo {
+			mu.Lock()
+			defer mu.Unlock()
+			return probeMap[c]
+		},
+	})
+	defer sc.closeAll()
+
+	registerTestPath(sc, "wan", 1, 1, 4)
+	registerTestPath(sc, "proxied", 2, 1, 2)
+
+	var wanSessions []*trackedSession
+	var wanConns []net.Conn
+	for i := 0; i < 4; i++ {
+		s, r, cleanup := newTestSmuxPair(t)
+		defer cleanup()
+		wanSessions = append(wanSessions, sc.addSession("wan", "test-client", 1, 1, 1, 4, r, s, 16))
+		wanConns = append(wanConns, r)
+	}
+
+	var lbConns []net.Conn
+	for i := 0; i < 2; i++ {
+		s, r, cleanup := newTestSmuxPair(t)
+		defer cleanup()
+		sc.addSession("proxied", "test-client", 1, 2, 1, 2, r, s, 16)
+		lbConns = append(lbConns, r)
+	}
+
+	// Put the 4 WAN sessions into distinct mutually-exclusive health states:
+	// [0] healthy, [1] suspect, [2] cooldown, [3] degraded (takes precedence over cooldown/suspect).
+	wanSessions[1].suspectStreams.Store(1)
+	wanSessions[2].cooldownUntilNs.Store(time.Now().Add(10 * time.Second).UnixNano())
+	wanSessions[3].tcpDegraded.Store(true)
+	wanSessions[3].cooldownUntilNs.Store(time.Now().Add(10 * time.Second).UnixNano())
+
+	mu.Lock()
+	probeMap[wanConns[0]] = network.TCPHealthInfo{Supported: true, Established: true, SndCwnd: 20, RTT: 40 * time.Millisecond, RTO: 250 * time.Millisecond, TotalRetrans: 1}
+	probeMap[wanConns[1]] = network.TCPHealthInfo{Supported: true, Established: true, SndCwnd: 10, RTT: 80 * time.Millisecond, RTO: 400 * time.Millisecond, Unacked: 2, TotalRetrans: 3}
+	probeMap[wanConns[2]] = network.TCPHealthInfo{Supported: true, Established: true, SndCwnd: 8, RTT: 100 * time.Millisecond, RTO: 600 * time.Millisecond, Retrans: 1, TotalRetrans: 5}
+	probeMap[wanConns[3]] = network.TCPHealthInfo{Supported: true, Established: true, SndCwnd: 2, RTT: 1200 * time.Millisecond, RTO: 3500 * time.Millisecond, Unacked: 3, Retrans: 2, TotalRetrans: 20, Lost: 1, Backoff: 2}
+	for _, r := range lbConns {
+		probeMap[r] = network.TCPHealthInfo{Supported: true, Established: true, Loopback: true, SndCwnd: 10, RTT: 50 * time.Microsecond, RTO: 200 * time.Millisecond}
+	}
+	mu.Unlock()
+
+	rep := sc.snapshot()
+	if len(rep.Paths) != 2 {
+		t.Fatalf("expected 2 paths, got %d", len(rep.Paths))
+	}
+
+	wan := rep.Paths[0]
+	if wan.Name != "wan" || wan.ActiveSessions != 4 ||
+		wan.HealthySessions != 1 || wan.SuspectSessions != 1 || wan.CooldownSessions != 1 || wan.DegradedSessions != 1 {
+		t.Fatalf("unexpected WAN session health breakdown: %+v", wan)
+	}
+	if !wan.HasTCPInfo || wan.TCPLoopbackOnly {
+		t.Fatalf("expected WAN HasTCPInfo=true and TCPLoopbackOnly=false, got %+v", wan)
+	}
+	// Sorted cwnds: [2, 8, 10, 20] -> median = 9, min = 2.
+	// Sorted RTTs: [40, 80, 100, 1200] -> median = 90, max = 1200.
+	if wan.TCPCwndMedian != 9 || wan.TCPCwndMin != 2 || wan.TCPRTTMsMedian != 90 || wan.TCPRTTMsMax != 1200 || wan.TCPRTOMsMax != 3500 {
+		t.Fatalf("unexpected WAN TCP aggregates: %+v", wan)
+	}
+	if wan.TCPUnackedSum != 5 || wan.TCPRetransSum != 3 || wan.TCPTotalRetransSum != 29 || wan.TCPLostSum != 1 || wan.TCPMaxBackoff != 2 {
+		t.Fatalf("unexpected WAN TCP sums: %+v", wan)
+	}
+
+	proxied := rep.Paths[1]
+	if proxied.Name != "proxied" || proxied.ActiveSessions != 2 || proxied.HealthySessions != 2 {
+		t.Fatalf("unexpected proxied path snapshot: %+v", proxied)
+	}
+	if proxied.HasTCPInfo || !proxied.TCPLoopbackOnly {
+		t.Fatalf("expected loopback-only path to set HasTCPInfo=false and TCPLoopbackOnly=true, got %+v", proxied)
+	}
+	if len(proxied.Sessions) != 2 || !proxied.Sessions[0].Loopback || !proxied.Sessions[0].HasTCPInfo {
+		t.Fatalf("expected per-session loopback TCP info in /api/paths Sessions, got %+v", proxied.Sessions)
 	}
 }

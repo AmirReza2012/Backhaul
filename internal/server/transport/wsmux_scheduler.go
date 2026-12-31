@@ -10,6 +10,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/musix/backhaul/internal/utils"
+	"github.com/musix/backhaul/internal/utils/network"
 	"github.com/musix/backhaul/internal/web"
 	"github.com/xtaci/smux"
 )
@@ -39,6 +40,7 @@ type trackedSession struct {
 	suspectStreams    atomic.Int32
 	tcpDegraded       atomic.Bool
 	tcpDegradedTicks  atomic.Int32
+	lastTCPInfo       atomic.Pointer[network.TCPHealthInfo]
 }
 
 func (ts *trackedSession) forceClose() {
@@ -97,6 +99,9 @@ type serverPathState struct {
 	totalStreams    atomic.Uint64
 	openErrors      atomic.Uint64
 	heartbeatErrors atomic.Uint64
+	stalledStreams  atomic.Uint64
+	stallEvictions  atomic.Uint64
+	tcpEvictions    atomic.Uint64
 }
 
 type schedulerOptions struct {
@@ -104,7 +109,7 @@ type schedulerOptions struct {
 	stallCooldown         time.Duration
 	maxStallsBeforeEvict  int
 	tcpDegradedEvictTicks int
-	tcpProbe              func(net.Conn) tcpHealthInfo
+	tcpProbe              func(net.Conn) network.TCPHealthInfo
 	onChange              func()
 }
 
@@ -118,7 +123,7 @@ type pathScheduler struct {
 	stallCooldown         time.Duration
 	maxStallsBeforeEvict  int32
 	tcpDegradedEvictTicks int32
-	tcpProbe              func(net.Conn) tcpHealthInfo
+	tcpProbe              func(net.Conn) network.TCPHealthInfo
 	capacityCh            chan struct{}
 	onChange              func()
 }
@@ -144,7 +149,7 @@ func newPathSchedulerWithOptions(opts schedulerOptions) *pathScheduler {
 		opts.tcpDegradedEvictTicks = 3
 	}
 	if opts.tcpProbe == nil {
-		opts.tcpProbe = probeTCPHealth
+		opts.tcpProbe = network.ProbeTCPHealth
 	}
 	return &pathScheduler{
 		paths:                 make(map[string]*serverPathState),
@@ -468,8 +473,8 @@ type stallRecordResult struct {
 	evicted      bool
 	strikes      int32
 	cooldown     time.Duration
-	tcpLevel     tcpHealthLevel
-	tcpInfo      tcpHealthInfo
+	tcpLevel     network.TCPHealthLevel
+	tcpInfo      network.TCPHealthInfo
 	scaleTargets []chan struct{}
 }
 
@@ -484,11 +489,15 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 		return stallRecordResult{}
 	}
 
-	var info tcpHealthInfo
+	var info network.TCPHealthInfo
 	if sc.tcpProbe != nil {
 		info = sc.tcpProbe(ts.rawConn)
+		if info.Supported {
+			infoCopy := info
+			ts.lastTCPInfo.Store(&infoCopy)
+		}
 	}
-	level := classifyTCPHealth(info)
+	level := network.ClassifyTCPHealth(info)
 
 	sc.mu.Lock()
 	if ts.closed.Load() {
@@ -500,18 +509,26 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 		return stallRecordResult{}
 	}
 
+	p := sc.paths[ts.pathName]
+	if p != nil {
+		p.stalledStreams.Add(1)
+	}
+
 	strikes := ts.consecutiveStalls.Add(1)
-	if level != tcpHealthHealthy {
+	if level != network.TCPHealthHealthy {
 		ts.tcpDegraded.Store(true)
 	}
 
-	shouldEvict := strikes >= sc.maxStallsBeforeEvict || level != tcpHealthHealthy
+	shouldEvict := strikes >= sc.maxStallsBeforeEvict || level != network.TCPHealthHealthy
 	if shouldEvict {
 		ts.closed.Store(true)
 		sc.removeSessionLocked(ts)
 		var scaleTargets []chan struct{}
-		if p, ok := sc.paths[ts.pathName]; ok && len(p.sessions) == 0 {
-			sc.maybeQueueScaleLocked(p, now, &scaleTargets)
+		if p != nil {
+			p.stallEvictions.Add(1)
+			if len(p.sessions) == 0 {
+				sc.maybeQueueScaleLocked(p, now, &scaleTargets)
+			}
 		}
 		sc.mu.Unlock()
 		go ts.forceClose()
@@ -545,8 +562,8 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 type evictedSessionInfo struct {
 	sessionID uint64
 	pathName  string
-	level     tcpHealthLevel
-	info      tcpHealthInfo
+	level     network.TCPHealthLevel
+	info      network.TCPHealthInfo
 }
 
 // probeSessionsHealth inspects live sessions via tcpProbe (Linux TCP_INFO) to
@@ -569,8 +586,8 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 	}
 
 	type probeOutcome struct {
-		info  tcpHealthInfo
-		level tcpHealthLevel
+		info  network.TCPHealthInfo
+		level network.TCPHealthLevel
 	}
 	outcomes := make(map[*trackedSession]probeOutcome, len(targets))
 	for _, ts := range targets {
@@ -581,9 +598,11 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 		if !info.Supported {
 			continue
 		}
+		infoCopy := info
+		ts.lastTCPInfo.Store(&infoCopy)
 		outcomes[ts] = probeOutcome{
 			info:  info,
-			level: classifyTCPHealth(info),
+			level: network.ClassifyTCPHealth(info),
 		}
 	}
 	if len(outcomes) == 0 {
@@ -603,7 +622,7 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 		healthyCount := 0
 		for _, ts := range p.sessions {
 			if out, ok := outcomes[ts]; ok {
-				if out.level == tcpHealthHealthy {
+				if out.level == network.TCPHealthHealthy {
 					healthyCount++
 				}
 			} else if !ts.tcpDegraded.Load() {
@@ -621,17 +640,18 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 			}
 
 			switch out.level {
-			case tcpHealthHealthy:
+			case network.TCPHealthHealthy:
 				ts.tcpDegraded.Store(false)
 				ts.tcpDegradedTicks.Store(0)
 				kept = append(kept, ts)
 
-			case tcpHealthDegraded:
+			case network.TCPHealthDegraded:
 				ts.tcpDegraded.Store(true)
 				ticks := ts.tcpDegradedTicks.Add(1)
 				if ticks >= sc.tcpDegradedEvictTicks && (healthyCount > 0 || ts.consecutiveStalls.Load() > 0) {
 					ts.closed.Store(true)
 					evictedFromPath = true
+					p.tcpEvictions.Add(1)
 					victims = append(victims, ts)
 					evicted = append(evicted, evictedSessionInfo{
 						sessionID: ts.id,
@@ -643,10 +663,11 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 					kept = append(kept, ts)
 				}
 
-			case tcpHealthSevere:
+			case network.TCPHealthSevere:
 				ts.tcpDegraded.Store(true)
 				ts.closed.Store(true)
 				evictedFromPath = true
+				p.tcpEvictions.Add(1)
 				victims = append(victims, ts)
 				evicted = append(evicted, evictedSessionInfo{
 					sessionID: ts.id,
@@ -962,18 +983,121 @@ func (sc *pathScheduler) acquireSession(spillover bool, excludePaths map[string]
 
 func (sc *pathScheduler) snapshot() web.PathStatusReport {
 	now := time.Now()
+	nowNs := now.UnixNano()
+
+	type capturedPath struct {
+		name            string
+		priority        int
+		weight          int
+		basePool        int
+		controlUp       bool
+		lastHeartbeat   time.Time
+		lastRTTMs       float64
+		ewmaRTTMs       float64
+		hasRTT          bool
+		totalStreams    uint64
+		openErrors      uint64
+		heartbeatErrors uint64
+		stalledStreams  uint64
+		stallEvictions  uint64
+		tcpEvictions    uint64
+		sessions        []*trackedSession
+	}
+
 	sc.mu.Lock()
 	sc.pruneClosedLocked()
+	captured := make([]capturedPath, 0, len(sc.paths))
+	for _, p := range sc.paths {
+		sessCopy := make([]*trackedSession, len(p.sessions))
+		copy(sessCopy, p.sessions)
+		captured = append(captured, capturedPath{
+			name:            p.name,
+			priority:        p.priority,
+			weight:          p.weight,
+			basePool:        p.basePool,
+			controlUp:       p.controlUp,
+			lastHeartbeat:   p.lastHeartbeat,
+			lastRTTMs:       p.lastRTTMs,
+			ewmaRTTMs:       p.ewmaRTTMs,
+			hasRTT:          p.hasRTT,
+			totalStreams:    p.totalStreams.Load(),
+			openErrors:      p.openErrors.Load(),
+			heartbeatErrors: p.heartbeatErrors.Load(),
+			stalledStreams:  p.stalledStreams.Load(),
+			stallEvictions:  p.stallEvictions.Load(),
+			tcpEvictions:    p.tcpEvictions.Load(),
+			sessions:        sessCopy,
+		})
+	}
+	sc.mu.Unlock()
 
-	snapshots := make([]web.PathSnapshot, 0, len(sc.paths))
+	snapshots := make([]web.PathSnapshot, 0, len(captured))
 	activeTier := 0
 
-	for _, p := range sc.paths {
+	for _, p := range captured {
 		var activeStreams, maxStreams int32
+		sessionSnaps := make([]web.SessionSnapshot, 0, len(p.sessions))
+
 		for _, ts := range p.sessions {
-			activeStreams += ts.activeStreams.Load()
+			active := ts.activeStreams.Load()
+			activeStreams += active
 			maxStreams += ts.maxStreams
+
+			info := ts.lastTCPInfo.Load()
+			if info == nil && sc.tcpProbe != nil && !ts.closed.Load() {
+				probed := sc.tcpProbe(ts.rawConn)
+				if probed.Supported {
+					info = &probed
+					ts.lastTCPInfo.Store(info)
+				}
+			}
+
+			var coolRemMs int64
+			if untilNs := ts.cooldownUntilNs.Load(); untilNs > nowNs {
+				coolRemMs = (untilNs - nowNs) / int64(time.Millisecond)
+				if coolRemMs < 1 {
+					coolRemMs = 1
+				}
+			}
+			suspect := int(ts.suspectStreams.Load())
+			tcpDeg := ts.tcpDegraded.Load()
+
+			health := "healthy"
+			switch {
+			case tcpDeg:
+				health = "degraded"
+			case coolRemMs > 0:
+				health = "cooldown"
+			case suspect > 0:
+				health = "suspect"
+			}
+
+			ss := web.SessionSnapshot{
+				ID:                  ts.id,
+				ActiveStreams:       int(active),
+				MaxStreams:          int(ts.maxStreams),
+				Health:              health,
+				ConsecutiveStalls:   int(ts.consecutiveStalls.Load()),
+				SuspectStreams:      suspect,
+				CooldownRemainingMs: coolRemMs,
+				TCPDegraded:         tcpDeg,
+			}
+			if info != nil && info.Supported {
+				ss.HasTCPInfo = true
+				ss.Loopback = info.Loopback
+				ss.Cwnd = info.SndCwnd
+				ss.RTTMs = float64(info.RTT.Microseconds()) / 1000.0
+				ss.RTOMs = float64(info.RTO.Microseconds()) / 1000.0
+				ss.Unacked = info.Unacked
+				ss.Retrans = info.Retrans
+				ss.TotalRetrans = info.TotalRetrans
+				ss.Lost = info.Lost
+				ss.Backoff = info.Backoff
+				ss.Retransmits = info.Retransmits
+			}
+			sessionSnaps = append(sessionSnaps, ss)
 		}
+
 		liveSessions := len(p.sessions)
 		up := p.controlUp && liveSessions > 0
 
@@ -995,7 +1119,7 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 			}
 		}
 
-		snapshots = append(snapshots, web.PathSnapshot{
+		snap := web.PathSnapshot{
 			Name:               p.name,
 			Priority:           p.priority,
 			Weight:             p.weight,
@@ -1010,12 +1134,17 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 			LastRTTMs:          p.lastRTTMs,
 			EWMARTTMs:          p.ewmaRTTMs,
 			LastHeartbeatAgeMs: hbAgeMs,
-			TotalStreams:       p.totalStreams.Load(),
-			OpenErrors:         p.openErrors.Load(),
-			HeartbeatErrors:    p.heartbeatErrors.Load(),
-		})
+			TotalStreams:       p.totalStreams,
+			OpenErrors:         p.openErrors,
+			HeartbeatErrors:    p.heartbeatErrors,
+			StalledStreams:     p.stalledStreams,
+			StallEvictions:     p.stallEvictions,
+			TCPEvictions:       p.tcpEvictions,
+			Sessions:           sessionSnaps,
+		}
+		web.SummarizeSessions(&snap)
+		snapshots = append(snapshots, snap)
 	}
-	sc.mu.Unlock()
 
 	sort.Slice(snapshots, func(i, j int) bool {
 		if snapshots[i].Priority != snapshots[j].Priority {

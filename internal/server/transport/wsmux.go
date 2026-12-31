@@ -290,8 +290,8 @@ func (s *WsMuxTransport) runHealthProbeLoop() {
 			evicted, scaleTargets := s.scheduler.probeSessionsHealth()
 			triggerScaleChannels(scaleTargets)
 			for _, ev := range evicted {
-				s.logger.Warnf("path %q: evicting degraded TCP session #%d (rto=%s, rtt=%s, cwnd=%d, unacked=%d, retrans=%d, lost=%d, backoff=%d, retransmits=%d)",
-					ev.pathName, ev.sessionID, ev.info.RTO, ev.info.RTT, ev.info.SndCwnd, ev.info.Unacked, ev.info.Retrans, ev.info.Lost, ev.info.Backoff, ev.info.Retransmits)
+				s.logger.Warnf("path %q: evicting degraded TCP session #%d (rto=%s, rtt=%s, cwnd=%d, unacked=%d, retrans=%d, total_retrans=%d, lost=%d, backoff=%d, retransmits=%d)",
+					ev.pathName, ev.sessionID, ev.info.RTO, ev.info.RTT, ev.info.SndCwnd, ev.info.Unacked, ev.info.Retrans, ev.info.TotalRetrans, ev.info.Lost, ev.info.Backoff, ev.info.Retransmits)
 			}
 		}
 	}

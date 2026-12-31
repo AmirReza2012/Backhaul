@@ -9,124 +9,290 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.3/css/all.min.css" />
 </head>
 
-
 <style>
     .dark {
-        background-color: #000000;
-        color: #fff;
+        background-color: #0b0d10;
+        color: #e5e7eb;
     }
 
     .dark .container {
-        background-color: #222123;
+        background-color: #181b20;
     }
 
     .dark .text-gray-800 {
-        color: #148b34;
+        color: #4ade80;
+    }
+
+    .dark .text-gray-700 {
+        color: #d1d5db;
+    }
+
+    .dark .text-gray-600,
+    .dark .text-gray-500 {
+        color: #9ca3af;
+    }
+
+    .dark .text-red-600 {
+        color: #f87171;
     }
 
     .dark .bg-gray-200 {
-        background-color: #121010
+        background-color: #242933;
+        color: #e5e7eb;
+    }
+
+    .dark .bg-gray-100 {
+        background-color: #1f242d;
+    }
+
+    .dark .bg-gray-50 {
+        background-color: #151921;
     }
 
     .dark .bg-gray-800 {
-        background-color: #1e4e23
+        background-color: #14532d;
+    }
+
+    .dark .border,
+    .dark th,
+    .dark td {
+        border-color: #374151;
+    }
+
+    .path-row {
+        cursor: pointer;
+    }
+
+    .path-row:hover {
+        background-color: #f3f4f6;
+    }
+
+    .dark .path-row:hover {
+        background-color: #232a36;
+    }
+
+    .subtable-row {
+        background-color: #f9fafb;
+    }
+
+    .dark .subtable-row {
+        background-color: #12161d;
+    }
+
+    .badge {
+        display: inline-block;
+        padding: 0.1rem 0.45rem;
+        border-radius: 9999px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        line-height: 1.25;
+        white-space: nowrap;
+    }
+
+    .badge-ok {
+        background-color: #dcfce7;
+        color: #166534;
+    }
+
+    .dark .badge-ok {
+        background-color: #14532d;
+        color: #86efac;
+    }
+
+    .badge-warn {
+        background-color: #fef3c7;
+        color: #92400e;
+    }
+
+    .dark .badge-warn {
+        background-color: #78350f;
+        color: #fde68a;
+    }
+
+    .badge-err {
+        background-color: #fee2e2;
+        color: #991b1b;
+    }
+
+    .dark .badge-err {
+        background-color: #7f1d1d;
+        color: #fecaca;
+    }
+
+    .badge-muted {
+        background-color: #e5e7eb;
+        color: #374151;
+    }
+
+    .dark .badge-muted {
+        background-color: #374151;
+        color: #d1d5db;
     }
 </style>
 
-<body class="bg-gray-100 dark:bg-gray-900 flex justify-center items-start min-h-screen m-0 p-0 font-sans" id="body"
+<body class="bg-gray-100 flex justify-center items-start min-h-screen m-0 p-0 font-sans" id="body"
     style="margin-bottom: 100px;">
-    <div class="dark:bg-gray-800 container mx-auto p-6 bg-white  shadow-lg rounded-lg mt-4 w-full max-w-3xl relative">
+    <div class="container mx-auto p-6 bg-white shadow-lg rounded-lg mt-4 w-full max-w-6xl relative">
         <button id="dark-mode-button"
-            class="absolute top-4 right-4 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 text-gray-800 dark:text-gray-200 font-bold py-2 px-4 rounded">
+            class="absolute top-4 right-4 bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold py-2 px-4 rounded">
             <i class="fas fa-moon"></i>
         </button>
-        <h1 class="text-2xl font-bold text-gray-800 dark:text-gray-200  text-center mb-6">System Stats
-            and Port Usage
-        </h1>
-        <div class="space-y-4 mb-6 p-4">
-            <div class="flex items-center"><i class="fas fa-link mr-2 "></i><strong>Tunnel Status:&nbsp;</strong>
-                <span id="tunnel-status" class="dark:text-gray-200">Loading...</span>
+        <h1 class="text-2xl font-bold text-gray-800 text-center mb-6">System Stats and Port Usage</h1>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-6 p-4">
+            <div class="flex items-center"><i class="fas fa-link mr-2"></i><strong>Tunnel Status:&nbsp;</strong>
+                <span id="tunnel-status">Loading...</span>
             </div>
-            <div class="flex items-center"><i class="fas fa-microchip mr-2 "></i><strong>CPU
-                    Usage:&nbsp;</strong> <span id="cpu-usage" class="dark:text-gray-200">Loading...</span></div>
-            <div class="flex items-center"><i class="fas fa-memory mr-2"></i><strong>RAM Usage:&nbsp;</strong> <span
-                    id="ram-usage" class="dark:text-gray-200">Loading...</span></div>
-            <div class="flex items-center"><i class="fas fa-hdd mr-2"></i><strong>Disk Usage:&nbsp;</strong> <span
-                    id="disk-usage" class="dark:text-gray-200">Loading...</span></div>
+            <div class="flex items-center"><i class="fas fa-microchip mr-2"></i><strong>CPU Usage:&nbsp;</strong>
+                <span id="cpu-usage">Loading...</span>
+            </div>
+            <div class="flex items-center"><i class="fas fa-memory mr-2"></i><strong>RAM Usage:&nbsp;</strong>
+                <span id="ram-usage">Loading...</span>
+            </div>
+            <div class="flex items-center"><i class="fas fa-hdd mr-2"></i><strong>Disk Usage:&nbsp;</strong>
+                <span id="disk-usage">Loading...</span>
+            </div>
             <div class="flex items-center"><i class="fas fa-exchange-alt mr-2"></i><strong>Swap Usage:&nbsp;</strong>
-                <span id="swap-usage" class="dark:text-gray-200">Loading...</span>
+                <span id="swap-usage">Loading...</span>
             </div>
-            <div class="flex items-center"><i class="fas fa-network-wired mr-2"></i><strong>Network
-                    Traffic:&nbsp;</strong> <span id="network-traffic" class="dark:text-gray-200">Loading...</span>
+            <div class="flex items-center"><i class="fas fa-network-wired mr-2"></i><strong>Network Traffic:&nbsp;</strong>
+                <span id="network-traffic">Loading...</span>
             </div>
             <div class="flex items-center"><i class="fas fa-route mr-2"></i><strong>Backhaul Traffic:&nbsp;</strong>
-                <span id="backhaul-traffic" class="dark:text-gray-200">Loading...</span>
+                <span id="backhaul-traffic">Loading...</span>
             </div>
-
             <div class="flex items-center"><i class="fas fa-download mr-2"></i><strong>Download Speed:&nbsp;</strong>
-                <span id="download-speed" class="dark:text-gray-200">Loading...</span>
+                <span id="download-speed">Loading...</span>
             </div>
-            <div class="flex items-center"><i class="fas fa-upload mr-2"></i><strong>Upload Speed:&nbsp;</strong> <span
-                    id="upload-speed" class="dark:text-gray-200">Loading...</span></div>
-            <div class="flex items-center"><i class="fas fa-project-diagram mr-2"></i><strong>All
-                    Connections:&nbsp;</strong>
-                <span id="all-connections" class="dark:text-gray-200">Loading...</span>
+            <div class="flex items-center"><i class="fas fa-upload mr-2"></i><strong>Upload Speed:&nbsp;</strong>
+                <span id="upload-speed">Loading...</span>
             </div>
-            <div class="flex items-center"><i class="fas fa-eye mr-2"></i><strong>Sniffer:&nbsp;</strong> <span
-                    id="sniffer" class="dark:text-gray-200">Loading...</span></div>
+            <div class="flex items-center"><i class="fas fa-project-diagram mr-2"></i><strong>All Connections:&nbsp;</strong>
+                <span id="all-connections">Loading...</span>
+            </div>
+            <div class="flex items-center"><i class="fas fa-eye mr-2"></i><strong>Sniffer:&nbsp;</strong>
+                <span id="sniffer">Loading...</span>
+            </div>
         </div>
 
-        <table id="port-usage-table" class="dark:bg-gray-800 w-full border-collapse text-left"
-            style="margin-bottom: 10px;">
-            <thead class="border px-4 py-2 bg-gray-200 dark:bg-gray-700">
-                <tr>
-                    <th class="border px-4 py-2 bg-gray-200 dark:bg-gray-700">Port</th>
-                    <th class="border px-4 py-2 bg-gray-200 dark:bg-gray-700">Usage</th>
-                </tr>
-            </thead>
-            <tbody class="bg-gray-10">
-                <tr>
-                    <td colspan="2" class="border px-4 py-2 text-center">Loading...
-                    </td>
-                </tr>
-            </tbody>
-        </table>
+        <section id="paths-section" class="mb-8 hidden">
+            <div class="flex flex-wrap items-center justify-between mb-3 gap-2">
+                <h2 class="text-xl font-bold text-gray-800">
+                    <i class="fas fa-sitemap mr-2"></i>Tunnel Paths &amp; Session Health
+                </h2>
+                <div id="paths-meta" class="text-sm text-gray-600 flex items-center gap-2"></div>
+            </div>
+            <div class="overflow-x-auto">
+                <table id="paths-table" class="w-full border-collapse text-left text-sm">
+                    <thead>
+                        <tr class="bg-gray-200">
+                            <th class="border px-3 py-2">Path</th>
+                            <th class="border px-3 py-2">State</th>
+                            <th class="border px-3 py-2">Sessions</th>
+                            <th class="border px-3 py-2">Streams</th>
+                            <th class="border px-3 py-2">Heartbeat</th>
+                            <th class="border px-3 py-2">TCP Health</th>
+                            <th class="border px-3 py-2">Errors / Evictions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="paths-tbody"></tbody>
+                </table>
+            </div>
+            <p class="text-xs text-gray-500 mt-2">Click a path row to expand or collapse per-session TCP_INFO and stall state.</p>
+        </section>
+
+        <div class="overflow-x-auto">
+            <table id="port-usage-table" class="w-full border-collapse text-left" style="margin-bottom: 10px;">
+                <thead class="border px-4 py-2 bg-gray-200">
+                    <tr>
+                        <th class="border px-4 py-2 bg-gray-200">Port</th>
+                        <th class="border px-4 py-2 bg-gray-200">Usage</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td colspan="2" class="border px-4 py-2 text-center">Loading...</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
     </div>
+
     <footer class="fixed bottom-0 w-full bg-gray-800 text-white text-center py-2">
         &copy; 2024 Backhaul Project
     </footer>
 
-
     <script>
+        const expandedPaths = new Set();
+
+        function el(tag, className, text) {
+            const node = document.createElement(tag);
+            if (className) node.className = className;
+            if (text !== undefined && text !== null) node.textContent = String(text);
+            return node;
+        }
+
+        function badge(text, kind) {
+            return el('span', 'badge badge-' + kind, text);
+        }
+
+        function fmtMs(val) {
+            if (typeof val !== 'number' || !isFinite(val)) return '-';
+            return val >= 100 ? val.toFixed(0) + 'ms' : val.toFixed(1) + 'ms';
+        }
+
+        function fmtNum(val) {
+            if (typeof val !== 'number' || !isFinite(val)) return '0';
+            return Number.isInteger(val) ? String(val) : val.toFixed(1);
+        }
+
+        function stateBadgeKind(state) {
+            if (state === 'up' || state === 'healthy') return 'ok';
+            if (state === 'degraded' || state === 'cooldown' || state === 'suspect') return 'warn';
+            return 'err';
+        }
+
+        function setSingleTableMessage(tbody, cols, msg) {
+            tbody.textContent = '';
+            const tr = document.createElement('tr');
+            const td = el('td', 'border px-4 py-2 text-center text-gray-500', msg);
+            td.colSpan = cols;
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+        }
+
         async function fetchData() {
+            const tableBody = document.querySelector('#port-usage-table tbody');
             try {
-                const response = await fetch('/data'); // Replace with your data endpoint
-                if (!response.ok) throw new Error('Network response was not ok');
+                const response = await fetch('/data');
+                if (response.status === 404) {
+                    setSingleTableMessage(tableBody, 2, 'Sniffer disabled');
+                    return;
+                }
+                if (!response.ok) throw new Error('HTTP ' + response.status);
                 const data = await response.json();
 
-                const tableBody = document.querySelector('#port-usage-table tbody');
-                tableBody.innerHTML = ''; // Clear existing rows
-
-                if (data.length === 0) {
-                    tableBody.innerHTML = '<tr><td colspan="2" class="border px-4 py-2 text-center">No data available</td></tr>';
-                } else {
-                    data.forEach(item => {
-                        const row = document.createElement('tr');
-                        row.innerHTML = `<td class="border px-4 py-2">${item.Port}</td><td class="border px-4 py-2">${item.ReadableUsage}</td>`;
-                        tableBody.appendChild(row);
-                    });
+                tableBody.textContent = '';
+                if (!Array.isArray(data) || data.length === 0) {
+                    setSingleTableMessage(tableBody, 2, 'No data available');
+                    return;
                 }
+                data.forEach(item => {
+                    const row = document.createElement('tr');
+                    row.appendChild(el('td', 'border px-4 py-2', item.Port));
+                    row.appendChild(el('td', 'border px-4 py-2', item.ReadableUsage));
+                    tableBody.appendChild(row);
+                });
             } catch (error) {
                 console.error('Error fetching data:', error);
-                const tableBody = document.querySelector('#port-usage-table tbody');
-                tableBody.innerHTML = '<tr><td colspan="2" class="border px-4 py-2 text-center">Error loading data</td></tr>';
+                setSingleTableMessage(tableBody, 2, 'Error loading data');
             }
         }
 
         async function fetchSystemStats() {
             try {
-                const response = await fetch('/stats'); // Replace with your stats endpoint
-                if (!response.ok) throw new Error('Network response was not ok');
+                const response = await fetch('/stats');
+                if (!response.ok) throw new Error('HTTP ' + response.status);
                 const stats = await response.json();
                 document.getElementById('tunnel-status').textContent = stats.tunnelStatus;
                 document.getElementById('cpu-usage').textContent = stats.cpuUsage;
@@ -141,30 +307,228 @@
                 document.getElementById('all-connections').textContent = stats.allConnections;
             } catch (error) {
                 console.error('Error fetching system stats:', error);
-                document.querySelector('.space-y-4').innerHTML = '<div>Error loading stats</div>';
+                document.getElementById('tunnel-status').textContent = 'Error loading stats';
             }
         }
 
-        // Fetch data every 3 seconds
+        function buildSessionSubTable(sessions) {
+            const wrap = el('div', 'overflow-x-auto py-1');
+            if (!Array.isArray(sessions) || sessions.length === 0) {
+                wrap.appendChild(el('div', 'text-xs text-gray-500 py-1', 'No active sessions on this path.'));
+                return wrap;
+            }
+
+            const tbl = el('table', 'w-full border-collapse text-left text-xs');
+            const thead = document.createElement('thead');
+            const hrow = el('tr', 'bg-gray-200');
+            ['Session', 'Health', 'Streams', 'CWND', 'RTT', 'RTO', 'Unacked', 'Retrans / Total', 'Lost', 'Backoff', 'Stalls', 'Cooldown']
+                .forEach(h => hrow.appendChild(el('th', 'border px-2 py-1', h)));
+            thead.appendChild(hrow);
+            tbl.appendChild(thead);
+
+            const tbody = document.createElement('tbody');
+            sessions.forEach(s => {
+                const tr = document.createElement('tr');
+                tr.appendChild(el('td', 'border px-2 py-1 font-mono', '#' + s.id));
+
+                const healthTd = el('td', 'border px-2 py-1');
+                healthTd.appendChild(badge(s.health || 'healthy', stateBadgeKind(s.health || 'healthy')));
+                if (s.loopback) {
+                    healthTd.appendChild(document.createTextNode(' '));
+                    healthTd.appendChild(badge('loopback', 'muted'));
+                }
+                tr.appendChild(healthTd);
+
+                const streamsText = s.max_streams > 0
+                    ? (s.active_streams + '/' + s.max_streams)
+                    : String(s.active_streams || 0);
+                tr.appendChild(el('td', 'border px-2 py-1 font-mono', streamsText));
+
+                if (s.has_tcp_info) {
+                    tr.appendChild(el('td', 'border px-2 py-1 font-mono', String(s.cwnd || 0)));
+                    tr.appendChild(el('td', 'border px-2 py-1 font-mono', fmtMs(s.rtt_ms || 0)));
+                    tr.appendChild(el('td', 'border px-2 py-1 font-mono', fmtMs(s.rto_ms || 0)));
+                    tr.appendChild(el('td', 'border px-2 py-1 font-mono', String(s.unacked || 0)));
+                    tr.appendChild(el('td', 'border px-2 py-1 font-mono', (s.retrans || 0) + '/' + (s.total_retrans || 0)));
+                    tr.appendChild(el('td', 'border px-2 py-1 font-mono', String(s.lost || 0)));
+                    tr.appendChild(el('td', 'border px-2 py-1 font-mono', String(s.backoff || 0)));
+                } else {
+                    for (let i = 0; i < 7; i++) {
+                        tr.appendChild(el('td', 'border px-2 py-1 text-gray-500', '-'));
+                    }
+                }
+
+                const stallText = s.suspect_streams > 0
+                    ? ((s.consecutive_stalls || 0) + ' (suspect ' + s.suspect_streams + ')')
+                    : String(s.consecutive_stalls || 0);
+                tr.appendChild(el('td', 'border px-2 py-1 font-mono', stallText));
+                tr.appendChild(el('td', 'border px-2 py-1 font-mono', s.cooldown_remaining_ms > 0 ? (s.cooldown_remaining_ms + 'ms') : '-'));
+                tbody.appendChild(tr);
+            });
+
+            tbl.appendChild(tbody);
+            wrap.appendChild(tbl);
+            return wrap;
+        }
+
+        function renderPaths(report) {
+            const section = document.getElementById('paths-section');
+            const meta = document.getElementById('paths-meta');
+            const tbody = document.getElementById('paths-tbody');
+
+            if (!report || !Array.isArray(report.paths) || report.paths.length === 0) {
+                section.classList.add('hidden');
+                return;
+            }
+            section.classList.remove('hidden');
+
+            meta.textContent = '';
+            meta.appendChild(badge('Role: ' + (report.role || 'unknown'), 'muted'));
+            const tierLabel = report.active_priority_tier > 0
+                ? ('Active Tier: ' + report.active_priority_tier)
+                : 'Active Tier: none';
+            meta.appendChild(badge(tierLabel, report.active_priority_tier > 0 ? 'ok' : 'err'));
+
+            tbody.textContent = '';
+            report.paths.forEach(p => {
+                const isExpanded = expandedPaths.has(p.name);
+                const tr = el('tr', 'path-row');
+                tr.addEventListener('click', () => {
+                    if (expandedPaths.has(p.name)) {
+                        expandedPaths.delete(p.name);
+                    } else {
+                        expandedPaths.add(p.name);
+                    }
+                    renderPaths(report);
+                });
+
+                // Path column
+                const pathTd = el('td', 'border px-3 py-2 align-top');
+                const titleLine = el('div', 'font-semibold flex items-center gap-1');
+                titleLine.appendChild(el('span', 'text-xs text-gray-500 font-mono', isExpanded ? 'v' : '>'));
+                titleLine.appendChild(el('span', '', p.name));
+                pathTd.appendChild(titleLine);
+
+                const subParts = ['P' + p.priority, 'W' + p.weight];
+                if (p.iface) subParts.push('iface=' + p.iface);
+                if (p.edge_ip) subParts.push('edge=' + p.edge_ip);
+                pathTd.appendChild(el('div', 'text-xs text-gray-500', subParts.join(' · ')));
+                tr.appendChild(pathTd);
+
+                // State column
+                const stateTd = el('td', 'border px-3 py-2 align-top');
+                stateTd.appendChild(badge(p.state || 'down', stateBadgeKind(p.state || 'down')));
+                if (!p.control_up) {
+                    stateTd.appendChild(el('div', 'text-xs text-gray-500 mt-1', 'ctrl down'));
+                }
+                tr.appendChild(stateTd);
+
+                // Sessions column
+                const sessTd = el('td', 'border px-3 py-2 align-top');
+                const poolLabel = p.target_pool > 0
+                    ? (p.active_sessions + '/' + p.target_pool)
+                    : String(p.active_sessions || 0);
+                sessTd.appendChild(el('div', 'font-mono font-semibold', poolLabel));
+                const breakdown = el('div', 'flex flex-wrap gap-1 mt-1');
+                if (p.healthy_sessions > 0) breakdown.appendChild(badge('H:' + p.healthy_sessions, 'ok'));
+                if (p.suspect_sessions > 0) breakdown.appendChild(badge('S:' + p.suspect_sessions, 'warn'));
+                if (p.cooldown_sessions > 0) breakdown.appendChild(badge('C:' + p.cooldown_sessions, 'warn'));
+                if (p.degraded_sessions > 0) breakdown.appendChild(badge('D:' + p.degraded_sessions, 'err'));
+                if (breakdown.childNodes.length > 0) sessTd.appendChild(breakdown);
+                tr.appendChild(sessTd);
+
+                // Streams column
+                const streamTd = el('td', 'border px-3 py-2 align-top font-mono');
+                const capText = p.max_streams > 0
+                    ? (p.active_streams + '/' + p.max_streams)
+                    : String(p.active_streams || 0);
+                streamTd.appendChild(el('div', '', capText));
+                streamTd.appendChild(el('div', 'text-xs text-gray-500', (p.total_streams || 0) + ' total'));
+                tr.appendChild(streamTd);
+
+                // Heartbeat column
+                const hbTd = el('td', 'border px-3 py-2 align-top font-mono text-xs');
+                if (p.has_rtt) {
+                    hbTd.appendChild(el('div', '', 'ewma ' + fmtMs(p.ewma_rtt_ms) + ' / last ' + fmtMs(p.last_rtt_ms)));
+                }
+                const ageText = (typeof p.last_heartbeat_age_ms === 'number' && p.last_heartbeat_age_ms >= 0)
+                    ? ('age ' + p.last_heartbeat_age_ms + 'ms')
+                    : 'no hb';
+                hbTd.appendChild(el('div', 'text-gray-500', ageText));
+                tr.appendChild(hbTd);
+
+                // TCP Health column
+                const tcpTd = el('td', 'border px-3 py-2 align-top text-xs');
+                if (p.has_tcp_info) {
+                    tcpTd.appendChild(el('div', 'font-mono',
+                        'cwnd ' + fmtNum(p.tcp_cwnd_median || 0) + '/' + (p.tcp_cwnd_min || 0) +
+                        ' · rtt ' + fmtMs(p.tcp_rtt_ms_median || 0) + '/' + fmtMs(p.tcp_rtt_ms_max || 0)));
+                    tcpTd.appendChild(el('div', 'font-mono text-gray-500',
+                        'rto max ' + fmtMs(p.tcp_rto_ms_max || 0) +
+                        ' · unack ' + (p.tcp_unacked_sum || 0) +
+                        ' · retr ' + (p.tcp_retrans_sum || 0) + '/' + (p.tcp_total_retrans_sum || 0)));
+                    if ((p.tcp_lost_sum || 0) > 0 || (p.tcp_max_backoff || 0) > 0) {
+                        tcpTd.appendChild(el('div', 'font-mono text-red-600',
+                            'lost ' + (p.tcp_lost_sum || 0) + ' · backoff ' + (p.tcp_max_backoff || 0)));
+                    }
+                } else if (p.tcp_loopback_only) {
+                    tcpTd.appendChild(badge('Loopback proxy — see client for WAN TCP_INFO', 'muted'));
+                } else {
+                    tcpTd.appendChild(el('span', 'text-gray-500', 'N/A'));
+                }
+                tr.appendChild(tcpTd);
+
+                // Errors / Evictions column
+                const errTd = el('td', 'border px-3 py-2 align-top font-mono text-xs');
+                errTd.appendChild(el('div', '',
+                    'stalls ' + (p.stalled_streams || 0) +
+                    ' · evict ' + (p.stall_evictions || 0) + '/' + (p.tcp_evictions || 0)));
+                errTd.appendChild(el('div', 'text-gray-500',
+                    'err d:' + (p.dial_errors || 0) + ' o:' + (p.open_errors || 0) + ' hb:' + (p.heartbeat_errors || 0)));
+                tr.appendChild(errTd);
+
+                tbody.appendChild(tr);
+
+                if (isExpanded) {
+                    const subTr = el('tr', 'subtable-row');
+                    const subTd = el('td', 'border px-4 py-2');
+                    subTd.colSpan = 7;
+                    subTd.appendChild(buildSessionSubTable(p.sessions));
+                    subTr.appendChild(subTd);
+                    tbody.appendChild(subTr);
+                }
+            });
+        }
+
+        async function fetchPaths() {
+            try {
+                const response = await fetch('/api/paths');
+                if (!response.ok) return;
+                const report = await response.json();
+                renderPaths(report);
+            } catch (error) {
+                console.error('Error fetching paths:', error);
+            }
+        }
+
         setInterval(() => {
             fetchData();
             fetchSystemStats();
+            fetchPaths();
         }, 3000);
 
-        // Initial fetch
         fetchData();
         fetchSystemStats();
+        fetchPaths();
 
-        // Dark mode button
         const darkModeButton = document.getElementById('dark-mode-button');
         darkModeButton.addEventListener('click', () => {
             const body = document.getElementById('body');
-            body.classList.toggle('dark'); // Toggle the dark class
-            if (body.classList.contains('dark')) {
-                darkModeButton.innerHTML = '<i class="fas fa-sun"></i>';
-            } else {
-                darkModeButton.innerHTML = '<i class="fas fa-moon"></i>';
-            }
+            body.classList.toggle('dark');
+            darkModeButton.textContent = '';
+            const icon = document.createElement('i');
+            icon.className = body.classList.contains('dark') ? 'fas fa-sun' : 'fas fa-moon';
+            darkModeButton.appendChild(icon);
         });
     </script>
 </body>
