@@ -29,10 +29,21 @@ func Run(configPath string, ctx context.Context) {
 	configType := ""
 	if cfg.Server.BindAddr != "" {
 		configType = "server"
-	} else if cfg.Client.RemoteAddr != "" {
+	} else if cfg.Client.RemoteAddr != "" || len(cfg.Client.Paths) > 0 {
 		configType = "client"
 	} else {
 		logger.Fatalf("neither server nor client configuration is properly set.")
+	}
+
+	if configType == "server" {
+		if err := cfg.Server.Validate(); err != nil {
+			logger.Fatalf("invalid server configuration: %v", err)
+		}
+	}
+	if configType == "client" {
+		if err := cfg.Client.Validate(); err != nil {
+			logger.Fatalf("invalid client configuration: %v", err)
+		}
 	}
 
 	// Determine whether to run as a server or client

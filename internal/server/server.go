@@ -114,6 +114,8 @@ func (s *Server) Start() {
 			Nodelay:          s.config.Nodelay,
 			KeepAlive:        time.Duration(s.config.Keepalive) * time.Second,
 			Heartbeat:        time.Duration(s.config.Heartbeat) * time.Second,
+			HeartbeatTimeout: s.config.EffectiveHeartbeatTimeout(),
+			Spillover:        s.config.SpilloverEnabled(),
 			Token:            s.config.Token,
 			ChannelSize:      s.config.ChannelSize,
 			Ports:            s.config.Ports,
@@ -124,10 +126,12 @@ func (s *Server) Start() {
 			MaxStreamBuffer:  s.config.MaxStreamBuffer,
 			Sniffer:          s.config.Sniffer,
 			WebPort:          s.config.WebPort,
+			WebAddr:          s.config.ListenWebAddr(),
 			SnifferLog:       s.config.SnifferLog,
 			Mode:             s.config.Transport,
 			TLSCertFile:      s.config.TLSCertFile,
 			TLSKeyFile:       s.config.TLSKeyFile,
+			TLSCerts:         s.config.TLSCerts,
 			ProxyProtocol:    s.config.ProxyProtocol,
 		}
 

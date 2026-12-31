@@ -43,13 +43,17 @@ func (c *Client) Start() {
 		}()
 	}
 
-	c.logger.Infof("client with remote address %s started successfully", c.config.RemoteAddr)
+	if len(c.config.Paths) > 0 {
+		c.logger.Infof("client starting with %d configured outbound paths", len(c.config.Paths))
+	} else {
+		c.logger.Infof("client with remote address %s started successfully", c.config.RemoteAddr)
 
-	switch target := network.ParseBindTarget(c.config.BindIface); target.Kind {
-	case network.BindIP:
-		c.logger.Infof("binding outbound connections to local IP %s", target.LocalAddr)
-	case network.BindDevice:
-		c.logger.Infof("binding outbound connections to device %s", target.Device)
+		switch target := network.ParseBindTarget(c.config.BindIface); target.Kind {
+		case network.BindIP:
+			c.logger.Infof("binding outbound connections to local IP %s", target.LocalAddr)
+		case network.BindDevice:
+			c.logger.Infof("binding outbound connections to device %s", target.Device)
+		}
 	}
 
 	switch c.config.Transport {
@@ -120,6 +124,23 @@ func (c *Client) Start() {
 		go WsClient.Start()
 
 	case config.WSMUX, config.WSSMUX:
+		paths, err := c.config.EffectivePaths()
+		if err != nil {
+			c.logger.Fatalf("invalid client paths: %v", err)
+		}
+		for _, p := range paths {
+			switch target := network.ParseBindTarget(p.BindIface); target.Kind {
+			case network.BindIP:
+				c.logger.Infof("path %q: remote=%s edge_ip=%s local_ip=%s priority=%d weight=%d pool=%d max_pool=%d",
+					p.Name, p.RemoteAddr, p.EdgeIP, target.LocalAddr, p.Priority, p.Weight, p.ConnectionPool, p.MaxPool)
+			case network.BindDevice:
+				c.logger.Infof("path %q: remote=%s edge_ip=%s device=%s priority=%d weight=%d pool=%d max_pool=%d",
+					p.Name, p.RemoteAddr, p.EdgeIP, target.Device, p.Priority, p.Weight, p.ConnectionPool, p.MaxPool)
+			default:
+				c.logger.Infof("path %q: remote=%s edge_ip=%s iface=default priority=%d weight=%d pool=%d max_pool=%d",
+					p.Name, p.RemoteAddr, p.EdgeIP, p.Priority, p.Weight, p.ConnectionPool, p.MaxPool)
+			}
+		}
 		wsMuxConfig := &transport.WsMuxConfig{
 			RemoteAddr:       c.config.RemoteAddr,
 			Nodelay:          c.config.Nodelay,
@@ -134,11 +155,13 @@ func (c *Client) Start() {
 			MaxStreamBuffer:  c.config.MaxStreamBuffer,
 			Sniffer:          c.config.Sniffer,
 			WebPort:          c.config.WebPort,
+			WebAddr:          c.config.ListenWebAddr(),
 			SnifferLog:       c.config.SnifferLog,
 			Mode:             c.config.Transport,
 			AggressivePool:   c.config.AggressivePool,
 			EdgeIP:           c.config.EdgeIP,
 			BindIface:        c.config.BindIface,
+			Paths:            paths,
 		}
 		wsMuxClient := transport.NewWSMuxClient(c.ctx, wsMuxConfig, c.logger)
 		go wsMuxClient.Start()
