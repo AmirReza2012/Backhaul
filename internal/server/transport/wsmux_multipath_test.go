@@ -754,10 +754,10 @@ type blackholeProxy struct {
 	targetAddr string
 	addr       string
 
-	frozen atomic.Bool
-	mu     sync.Mutex
-	ln     net.Listener
-	conns  []net.Conn
+	frozen     atomic.Bool
+	mu         sync.Mutex
+	ln         net.Listener
+	conns      []net.Conn
 	unfreezeCh chan struct{}
 }
 
@@ -1258,12 +1258,12 @@ type switchableProxy struct {
 	targetAddr string
 	addr       string
 
-	mu       sync.Mutex
-	ln       net.Listener
-	gen      int
-	frozen   map[int]bool
-	conns    []net.Conn
-	closeCh  chan struct{}
+	mu      sync.Mutex
+	ln      net.Listener
+	gen     int
+	frozen  map[int]bool
+	conns   []net.Conn
+	closeCh chan struct{}
 }
 
 func newSwitchableProxy(t *testing.T, targetAddr string) *switchableProxy {
@@ -1598,4 +1598,440 @@ func TestWSMuxIPv6EdgeIPAndLoopbackBind(t *testing.T) {
 	})
 
 	echoRoundTrip(t, srv.LocalAddrs()[0], []byte("hello-over-ipv6-edge-ip"))
+}
+
+// wedgableTunnelProxy forwards /channel normally and allows tests to wedge
+// individual /tunnel TCP connections in-place (keeping TCP sockets ESTABLISHED
+// while dropping all forwarded bytes in both directions so smux OpenStream and
+// SendBinaryString still succeed locally on the server, exactly mimicking a
+// wedged TCP flow stuck in RTO backoff).
+type wedgableTunnel struct {
+	wedged atomic.Bool
+	closed atomic.Bool
+}
+
+type wedgableTunnelProxy struct {
+	targetAddr string
+	addr       string
+	ln         net.Listener
+
+	mu      sync.Mutex
+	tunnels []*wedgableTunnel
+}
+
+func newWedgableTunnelProxy(t *testing.T, targetAddr string) *wedgableTunnelProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("wedgableTunnelProxy listen: %v", err)
+	}
+	p := &wedgableTunnelProxy{
+		targetAddr: targetAddr,
+		addr:       ln.Addr().String(),
+		ln:         ln,
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go p.acceptLoop()
+	return p
+}
+
+func (p *wedgableTunnelProxy) acceptLoop() {
+	for {
+		src, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		go p.handleConn(src)
+	}
+}
+
+func (p *wedgableTunnelProxy) handleConn(src net.Conn) {
+	dst, err := net.DialTimeout("tcp", p.targetAddr, 2*time.Second)
+	if err != nil {
+		_ = src.Close()
+		return
+	}
+
+	firstBuf := make([]byte, 4096)
+	n, err := src.Read(firstBuf)
+	if err != nil {
+		_ = src.Close()
+		_ = dst.Close()
+		return
+	}
+	if _, err := dst.Write(firstBuf[:n]); err != nil {
+		_ = src.Close()
+		_ = dst.Close()
+		return
+	}
+
+	var tun *wedgableTunnel
+	if bytes.HasPrefix(firstBuf[:n], []byte("GET /tunnel")) {
+		tun = &wedgableTunnel{}
+		p.mu.Lock()
+		p.tunnels = append(p.tunnels, tun)
+		p.mu.Unlock()
+	}
+
+	copyDir := func(from, to net.Conn) {
+		buf := make([]byte, 16*1024)
+		for {
+			nr, rerr := from.Read(buf)
+			if nr > 0 {
+				if tun == nil || !tun.wedged.Load() {
+					if _, werr := to.Write(buf[:nr]); werr != nil {
+						break
+					}
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		if tun != nil {
+			tun.closed.Store(true)
+		}
+		_ = from.Close()
+		_ = to.Close()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		copyDir(src, dst)
+	}()
+	go func() {
+		defer wg.Done()
+		copyDir(dst, src)
+	}()
+	wg.Wait()
+}
+
+func (p *wedgableTunnelProxy) WedgeTunnel(index int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.tunnels) {
+		return false
+	}
+	p.tunnels[index].wedged.Store(true)
+	return true
+}
+
+func (p *wedgableTunnelProxy) TunnelClosed(index int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index < 0 || index >= len(p.tunnels) {
+		return false
+	}
+	return p.tunnels[index].closed.Load()
+}
+
+func (p *wedgableTunnelProxy) TotalTunnels() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.tunnels)
+}
+
+func tryEchoRoundTrip(addr string, payload []byte, timeout time.Duration) error {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write(payload); err != nil {
+		return err
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		return err
+	}
+	if !bytes.Equal(got, payload) {
+		return fmt.Errorf("echo mismatch: got %q want %q", got, payload)
+	}
+	return nil
+}
+
+func TestWSMuxWedgedSessionDoesNotPinSequentialStreamsAndEvicts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:             "127.0.0.1:0",
+		Token:                "wedge-token",
+		Ports:                []string{"127.0.0.1:0=" + echoAddr},
+		Nodelay:              true,
+		KeepAlive:            10 * time.Second,
+		Heartbeat:            200 * time.Millisecond,
+		HeartbeatTimeout:     2 * time.Second,
+		Spillover:            true,
+		MuxCon:               8,
+		MuxVersion:           2,
+		Mode:                 config.WSMUX,
+		StallThreshold:       120 * time.Millisecond,
+		StallCooldown:        250 * time.Millisecond,
+		MaxStallsBeforeEvict: 2,
+		HealthProbeInterval:  100 * time.Millisecond,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	proxy := newWedgableTunnelProxy(t, srv.TunnelAddr())
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:             "wedge-token",
+		Nodelay:           true,
+		KeepAlive:         10 * time.Second,
+		RetryInterval:     100 * time.Millisecond,
+		DialTimeOut:       2 * time.Second,
+		ReplenishInterval: 100 * time.Millisecond,
+		MuxVersion:        2,
+		Mode:              config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{
+				Name:           "main",
+				RemoteAddr:     proxy.addr,
+				Priority:       1,
+				Weight:         1,
+				ConnectionPool: 3,
+				MaxPool:        6,
+			},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "main path up with 3 sessions", func() bool {
+		p, ok := findPath(srv.PathStatus(), "main")
+		return ok && p.Up && p.ActiveSessions == 3 && proxy.TotalTunnels() == 3
+	})
+
+	forwardAddr := srv.LocalAddrs()[0]
+
+	// Wedge tunnel #0 (the earliest session at index 0 in p.sessions).
+	if !proxy.WedgeTunnel(0) {
+		t.Fatalf("failed to wedge tunnel 0")
+	}
+
+	// Open 2 long-lived active streams on the healthy sessions so healthy sessions
+	// carry activeStreams >= 1 while wedged tunnel #0 sits at activeStreams == 0
+	// (the exact condition that turned v0.8.0's min-activeStreams scheduler into a blackhole magnet).
+	var held []net.Conn
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	for attempt := 0; attempt < 8 && len(held) < 2; attempt++ {
+		c, err := net.DialTimeout("tcp", forwardAddr, 500*time.Millisecond)
+		if err != nil {
+			continue
+		}
+		_ = c.SetDeadline(time.Now().Add(250 * time.Millisecond))
+		msg := []byte("hold-live-stream")
+		if _, err := c.Write(msg); err != nil {
+			_ = c.Close()
+			continue
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			_ = c.Close()
+			continue
+		}
+		_ = c.SetDeadline(time.Time{})
+		held = append(held, c)
+	}
+	if len(held) < 2 {
+		t.Fatalf("expected to establish 2 live streams on healthy sessions, got %d", len(held))
+	}
+
+	// Run sequential probes with short timeouts: unlike v0.8.0 (where 0/6 would
+	// succeed because every probe pinned to wedged session 0), sequential probes
+	// must distribute across the healthy sessions and mostly succeed immediately.
+	successes := 0
+	for i := 0; i < 6; i++ {
+		if err := tryEchoRoundTrip(forwardAddr, []byte(fmt.Sprintf("seq-probe-%d", i)), 250*time.Millisecond); err == nil {
+			successes++
+		}
+	}
+	if successes < 4 {
+		t.Fatalf("expected at least 4/6 sequential probes to succeed while session 0 is wedged, got %d/6", successes)
+	}
+
+	// Continue sending probes across cooldown windows until wedged tunnel #0 hits
+	// its consecutive stall limit, gets evicted by the server, and is replenished
+	// by the client with a fresh healthy tunnel session (#4).
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) && !proxy.TunnelClosed(0) {
+		_ = tryEchoRoundTrip(forwardAddr, []byte("drive-eviction"), 220*time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
+	}
+	if !proxy.TunnelClosed(0) {
+		t.Fatalf("expected wedged tunnel 0 to be evicted and force-closed by the server")
+	}
+
+	waitFor(t, 5*time.Second, "client replenishes evicted wedged session with fresh tunnel", func() bool {
+		p, ok := findPath(srv.PathStatus(), "main")
+		return ok && p.Up && p.ActiveSessions >= 3 && proxy.TotalTunnels() >= 4
+	})
+
+	// Once replaced, 100% of sequential probes must succeed cleanly.
+	for i := 0; i < 6; i++ {
+		if err := tryEchoRoundTrip(forwardAddr, []byte(fmt.Sprintf("post-heal-%d", i)), 2*time.Second); err != nil {
+			t.Fatalf("post-heal sequential probe %d failed: %v", i, err)
+		}
+	}
+}
+
+func TestWSMuxHealthySessionNotEvictedByFalsePositives(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	// Allocate and immediately close a TCP port so remote dials get fast ECONNREFUSED.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen unused port: %v", err)
+	}
+	refusedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	// Start a backend that accepts TCP, reads incoming bytes, and never replies.
+	silentLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen silent backend: %v", err)
+	}
+	defer silentLn.Close()
+	go func() {
+		for {
+			c, err := silentLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:             "127.0.0.1:0",
+		Token:                "fp-token",
+		Ports:                []string{"127.0.0.1:0=" + echoAddr, "127.0.0.1:0=" + refusedAddr, "127.0.0.1:0=" + silentLn.Addr().String()},
+		Nodelay:              true,
+		KeepAlive:            10 * time.Second,
+		Heartbeat:            200 * time.Millisecond,
+		HeartbeatTimeout:     2 * time.Second,
+		Spillover:            true,
+		MuxCon:               8,
+		MuxVersion:           2,
+		Mode:                 config.WSMUX,
+		StallThreshold:       120 * time.Millisecond,
+		StallCooldown:        200 * time.Millisecond,
+		MaxStallsBeforeEvict: 2,
+		HealthProbeInterval:  100 * time.Millisecond,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	proxy := newWedgableTunnelProxy(t, srv.TunnelAddr())
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:             "fp-token",
+		Nodelay:           true,
+		KeepAlive:         10 * time.Second,
+		RetryInterval:     100 * time.Millisecond,
+		DialTimeOut:       2 * time.Second,
+		ReplenishInterval: 100 * time.Millisecond,
+		MuxVersion:        2,
+		Mode:              config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{
+				Name:           "single",
+				RemoteAddr:     proxy.addr,
+				Priority:       1,
+				Weight:         1,
+				ConnectionPool: 1,
+				MaxPool:        2,
+			},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "single session up", func() bool {
+		p, ok := findPath(srv.PathStatus(), "single")
+		return ok && p.Up && p.ActiveSessions == 1 && proxy.TotalTunnels() == 1
+	})
+
+	addrs := srv.LocalAddrs()
+	echoFwd, refusedFwd, silentFwd := addrs[0], addrs[1], addrs[2]
+
+	// 1. Fast remote connection refused (EOF from remote peer) must not evict the session.
+	for i := 0; i < 4; i++ {
+		c, err := net.DialTimeout("tcp", refusedFwd, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial refused port: %v", err)
+		}
+		_, _ = c.Write([]byte("ping"))
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 16)
+		_, _ = c.Read(buf)
+		_ = c.Close()
+	}
+
+	// 2. Idle disconnects (0 bytes sent by caller, closed after StallThreshold) must not evict.
+	for i := 0; i < 3; i++ {
+		c, err := net.DialTimeout("tcp", echoFwd, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial idle port: %v", err)
+		}
+		time.Sleep(180 * time.Millisecond)
+		_ = c.Close()
+	}
+
+	// 3. A hung remote backend while another stream on the same session actively receives
+	// remote bytes must NOT falsely blame, suspect-scale, or evict the healthy tunnel session.
+	activeEcho, err := net.DialTimeout("tcp", echoFwd, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial active echo: %v", err)
+	}
+	defer activeEcho.Close()
+	for i := 0; i < 3; i++ {
+		silentConn, err := net.DialTimeout("tcp", silentFwd, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial silent backend: %v", err)
+		}
+		_, _ = silentConn.Write([]byte("wait-forever"))
+		// Drive remote progress on the same session while silentConn waits past StallThreshold.
+		time.Sleep(80 * time.Millisecond)
+		msg := []byte("keep-progress-alive")
+		_ = activeEcho.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := activeEcho.Write(msg); err != nil {
+			t.Fatalf("active echo write: %v", err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(activeEcho, got); err != nil {
+			t.Fatalf("active echo read: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		// Issuing a new stream while silentConn is still open past StallThreshold must not
+		// treat the healthy session as suspect or trigger unnecessary pool expansion.
+		echoRoundTrip(t, echoFwd, []byte("concurrent-while-silent-open"))
+		_ = silentConn.Close()
+	}
+
+	// Give any deferred handlers time to settle, then verify session #0 was never evicted or scaled.
+	time.Sleep(150 * time.Millisecond)
+	if proxy.TunnelClosed(0) || proxy.TotalTunnels() != 1 {
+		t.Fatalf("healthy session was falsely evicted or expanded (closed=%v, totalTunnels=%d)", proxy.TunnelClosed(0), proxy.TotalTunnels())
+	}
+	echoRoundTrip(t, echoFwd, []byte("still-on-original-session"))
 }

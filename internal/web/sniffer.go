@@ -193,8 +193,16 @@ func (m *Usage) Monitor() {
 var indexHTML embed.FS
 
 func (m *Usage) handleIndex(w http.ResponseWriter, r *http.Request) {
-	usageData := m.getUsageFromFile()
-	readableData := m.usageDataWithReadableUsage(usageData)
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+
+	var readableData any
+	if m.sniffer {
+		usageData := m.getUsageFromFile()
+		readableData = m.usageDataWithReadableUsage(usageData)
+	}
 
 	tmpl, err := template.ParseFS(indexHTML, "index.html")
 	if err != nil {
