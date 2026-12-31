@@ -29,10 +29,19 @@ func Run(configPath string, ctx context.Context) {
 	configType := ""
 	if cfg.Server.BindAddr != "" {
 		configType = "server"
-	} else if cfg.Client.RemoteAddr != "" {
+	} else if cfg.Client.RemoteAddr != "" || len(cfg.Client.Paths) > 0 {
 		configType = "client"
 	} else {
 		logger.Fatalf("neither server nor client configuration is properly set.")
+	}
+
+	if configType == "client" && len(cfg.Client.Paths) > 0 {
+		if cfg.Client.Transport != config.WSMUX && cfg.Client.Transport != config.WSSMUX {
+			logger.Fatalf("[[client.paths]] is only supported for wsmux and wssmux transports (got %q)", cfg.Client.Transport)
+		}
+		if _, err := cfg.Client.EffectivePaths(); err != nil {
+			logger.Fatalf("invalid client paths configuration: %v", err)
+		}
 	}
 
 	// Determine whether to run as a server or client

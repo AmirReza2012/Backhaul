@@ -30,8 +30,11 @@ type Usage struct {
 	sniffer      bool
 	snifferLog   string
 	mu           sync.Mutex
+	statusMu     sync.RWMutex
 	totalTraffic uint64
 	tunnelStatus *string
+	statusText   string
+	pathProvider PathStatusProvider
 }
 
 type PortUsage struct {
@@ -69,16 +72,86 @@ func NewDataStore(listenAddr string, shutdownCtx context.Context, snifferLog str
 	return u
 }
 
-func (m *Usage) Monitor() {
+// SetPathStatusProvider registers a live multi-path status callback for /api/paths and /metrics.
+func (m *Usage) SetPathStatusProvider(provider PathStatusProvider) {
+	m.statusMu.Lock()
+	m.pathProvider = provider
+	m.statusMu.Unlock()
+}
+
+// SetTunnelStatus updates the human-readable tunnel status string safely across goroutines.
+func (m *Usage) SetTunnelStatus(status string) {
+	m.statusMu.Lock()
+	m.statusText = status
+	if m.tunnelStatus != nil {
+		*m.tunnelStatus = status
+	}
+	m.statusMu.Unlock()
+}
+
+func (m *Usage) getTunnelStatus() string {
+	m.statusMu.RLock()
+	defer m.statusMu.RUnlock()
+	if m.statusText != "" {
+		return m.statusText
+	}
+	if m.tunnelStatus != nil {
+		return *m.tunnelStatus
+	}
+	return ""
+}
+
+// Handler returns the HTTP handler serving /, /stats, /data (when sniffer is enabled),
+// /api/paths, and /metrics.
+func (m *Usage) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", m.handleIndex) // handle index
 	mux.HandleFunc("/stats", m.statsHandler)
+	mux.HandleFunc("/api/paths", m.handlePaths)
+	mux.HandleFunc("/metrics", m.handleMetrics)
 	if m.sniffer {
 		mux.HandleFunc("/data", m.handleData) // New route for JSON data
 	}
+	return mux
+}
+
+func (m *Usage) handlePaths(w http.ResponseWriter, r *http.Request) {
+	m.statusMu.RLock()
+	provider := m.pathProvider
+	m.statusMu.RUnlock()
+
+	report := PathStatusReport{Paths: []PathSnapshot{}}
+	if provider != nil {
+		report = provider()
+		if report.Paths == nil {
+			report.Paths = []PathSnapshot{}
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(report); err != nil {
+		m.logger.Errorf("error encoding paths JSON response: %v", err)
+	}
+}
+
+func (m *Usage) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	m.statusMu.RLock()
+	provider := m.pathProvider
+	m.statusMu.RUnlock()
+
+	report := PathStatusReport{}
+	if provider != nil {
+		report = provider()
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	WritePrometheusMetrics(w, report)
+}
+
+func (m *Usage) Monitor() {
 	m.server = &http.Server{
 		Addr:    m.listenAddr,
-		Handler: mux,
+		Handler: m.Handler(),
 	}
 
 	go func() {
@@ -404,7 +477,7 @@ func (m *Usage) getSystemStats() (*SystemStats, error) {
 	downloadSpeed := float64(finalStats.BytesRecv - initialStats.BytesRecv)
 
 	stats := &SystemStats{
-		TunnelStatus:    *m.tunnelStatus,
+		TunnelStatus:    m.getTunnelStatus(),
 		CPUUsage:        m.formatFloat(cpuPercent[0]),
 		RAMUsage:        m.convertBytesToReadable(memStats.Used),
 		DiskUsage:       m.convertBytesToReadable(diskStats.Used),
