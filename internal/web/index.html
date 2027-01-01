@@ -252,7 +252,7 @@
 
         function stateBadgeKind(state) {
             if (state === 'up' || state === 'healthy') return 'ok';
-            if (state === 'degraded' || state === 'cooldown' || state === 'suspect') return 'warn';
+            if (state === 'degraded' || state === 'cooldown' || state === 'suspect' || state === 'probing') return 'warn';
             return 'err';
         }
 
@@ -430,6 +430,20 @@
                 // State column
                 const stateTd = el('td', 'border px-3 py-2 align-top');
                 stateTd.appendChild(badge(p.state || 'down', stateBadgeKind(p.state || 'down')));
+                if (p.circuit_state && p.circuit_state !== 'healthy') {
+                    const cbWrap = el('div', 'mt-1');
+                    let cbLabel = 'circuit: ' + p.circuit_state;
+                    if (p.circuit_state === 'open' && p.circuit_cooldown_ms > 0) {
+                        cbLabel += ' (' + Math.ceil(p.circuit_cooldown_ms / 1000) + 's)';
+                    }
+                    cbWrap.appendChild(badge(cbLabel, stateBadgeKind(p.circuit_state)));
+                    stateTd.appendChild(cbWrap);
+                }
+                if (p.client_throttled) {
+                    const thWrap = el('div', 'mt-1');
+                    thWrap.appendChild(badge('throttled', 'warn'));
+                    stateTd.appendChild(thWrap);
+                }
                 if (!p.control_up) {
                     stateTd.appendChild(el('div', 'text-xs text-gray-500 mt-1', 'ctrl down'));
                 }
@@ -483,8 +497,16 @@
                         tcpTd.appendChild(el('div', 'font-mono text-red-600',
                             'lost ' + (p.tcp_lost_sum || 0) + ' · backoff ' + (p.tcp_max_backoff || 0)));
                     }
-                } else if (p.tcp_loopback_only) {
-                    tcpTd.appendChild(badge('Loopback proxy — see client for WAN TCP_INFO', 'muted'));
+                } else if (p.tcp_loopback_only || p.client_has_health) {
+                    if (p.tcp_loopback_only) {
+                        tcpTd.appendChild(badge('Loopback proxy', 'muted'));
+                    }
+                    if (p.client_has_health) {
+                        tcpTd.appendChild(el('div', 'font-mono text-gray-500 mt-1',
+                            'client WAN H:' + (p.client_healthy_sessions || 0) +
+                            ' D:' + (p.client_degraded_sessions || 0) +
+                            ' · evict ' + (p.client_tcp_evictions || 0)));
+                    }
                 } else {
                     tcpTd.appendChild(el('span', 'text-gray-500', 'N/A'));
                 }
@@ -495,6 +517,11 @@
                 errTd.appendChild(el('div', '',
                     'stalls ' + (p.stalled_streams || 0) +
                     ' · evict ' + (p.stall_evictions || 0) + '/' + (p.tcp_evictions || 0)));
+                if ((p.circuit_trips || 0) > 0 || (p.probes_total || 0) > 0) {
+                    errTd.appendChild(el('div', 'text-gray-500',
+                        'trips ' + (p.circuit_trips || 0) +
+                        ' · probes ' + (p.probes_succeeded || 0) + '/' + (p.probes_total || 0)));
+                }
                 errTd.appendChild(el('div', 'text-gray-500',
                     'err d:' + (p.dial_errors || 0) + ' o:' + (p.open_errors || 0) + ' hb:' + (p.heartbeat_errors || 0)));
                 tr.appendChild(errTd);

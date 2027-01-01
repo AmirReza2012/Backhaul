@@ -33,47 +33,58 @@ type SessionSnapshot struct {
 
 // PathSnapshot captures runtime health, capacity, and latency metrics for one tunnel path.
 type PathSnapshot struct {
-	Name               string            `json:"name"`
-	Priority           int               `json:"priority"`
-	Weight             int               `json:"weight"`
-	RemoteAddr         string            `json:"remote_addr,omitempty"`
-	EdgeIP             string            `json:"edge_ip,omitempty"`
-	BindIface          string            `json:"iface,omitempty"`
-	State              string            `json:"state"` // "up", "degraded", "down"
-	Up                 bool              `json:"up"`
-	ControlUp          bool              `json:"control_up"`
-	ActiveSessions     int               `json:"active_sessions"`
-	TargetPool         int               `json:"target_pool,omitempty"`
-	ActiveStreams      int               `json:"active_streams"`
-	MaxStreams         int               `json:"max_streams,omitempty"`
-	HasRTT             bool              `json:"has_rtt"`
-	LastRTTMs          float64           `json:"last_rtt_ms"`
-	EWMARTTMs          float64           `json:"ewma_rtt_ms"`
-	LastHeartbeatAgeMs int64             `json:"last_heartbeat_age_ms"`
-	TotalStreams       uint64            `json:"total_streams"`
-	DialErrors         uint64            `json:"dial_errors"`
-	OpenErrors         uint64            `json:"open_errors"`
-	HeartbeatErrors    uint64            `json:"heartbeat_errors"`
-	HealthySessions    int               `json:"healthy_sessions"`
-	CooldownSessions   int               `json:"cooldown_sessions"`
-	SuspectSessions    int               `json:"suspect_sessions"`
-	DegradedSessions   int               `json:"degraded_sessions"`
-	StalledStreams     uint64            `json:"stalled_streams"`
-	StallEvictions     uint64            `json:"stall_evictions"`
-	TCPEvictions       uint64            `json:"tcp_evictions"`
-	HasTCPInfo         bool              `json:"has_tcp_info"`
-	TCPLoopbackOnly    bool              `json:"tcp_loopback_only,omitempty"`
-	TCPCwndMedian      float64           `json:"tcp_cwnd_median,omitempty"`
-	TCPCwndMin         uint32            `json:"tcp_cwnd_min,omitempty"`
-	TCPRTTMsMedian     float64           `json:"tcp_rtt_ms_median,omitempty"`
-	TCPRTTMsMax        float64           `json:"tcp_rtt_ms_max,omitempty"`
-	TCPRTOMsMax        float64           `json:"tcp_rto_ms_max,omitempty"`
-	TCPUnackedSum      uint32            `json:"tcp_unacked_sum,omitempty"`
-	TCPRetransSum      uint32            `json:"tcp_retrans_sum,omitempty"`
-	TCPTotalRetransSum uint64            `json:"tcp_total_retrans_sum,omitempty"`
-	TCPLostSum         uint32            `json:"tcp_lost_sum,omitempty"`
-	TCPMaxBackoff      uint8             `json:"tcp_max_backoff,omitempty"`
-	Sessions           []SessionSnapshot `json:"sessions,omitempty"`
+	Name                   string            `json:"name"`
+	Priority               int               `json:"priority"`
+	Weight                 int               `json:"weight"`
+	RemoteAddr             string            `json:"remote_addr,omitempty"`
+	EdgeIP                 string            `json:"edge_ip,omitempty"`
+	BindIface              string            `json:"iface,omitempty"`
+	State                  string            `json:"state"` // "up", "degraded", "down"
+	Up                     bool              `json:"up"`
+	ControlUp              bool              `json:"control_up"`
+	ActiveSessions         int               `json:"active_sessions"`
+	TargetPool             int               `json:"target_pool,omitempty"`
+	ActiveStreams          int               `json:"active_streams"`
+	MaxStreams             int               `json:"max_streams,omitempty"`
+	HasRTT                 bool              `json:"has_rtt"`
+	LastRTTMs              float64           `json:"last_rtt_ms"`
+	EWMARTTMs              float64           `json:"ewma_rtt_ms"`
+	LastHeartbeatAgeMs     int64             `json:"last_heartbeat_age_ms"`
+	TotalStreams           uint64            `json:"total_streams"`
+	DialErrors             uint64            `json:"dial_errors"`
+	OpenErrors             uint64            `json:"open_errors"`
+	HeartbeatErrors        uint64            `json:"heartbeat_errors"`
+	HealthySessions        int               `json:"healthy_sessions"`
+	CooldownSessions       int               `json:"cooldown_sessions"`
+	SuspectSessions        int               `json:"suspect_sessions"`
+	DegradedSessions       int               `json:"degraded_sessions"`
+	StalledStreams         uint64            `json:"stalled_streams"`
+	StallEvictions         uint64            `json:"stall_evictions"`
+	TCPEvictions           uint64            `json:"tcp_evictions"`
+	CircuitState           string            `json:"circuit_state,omitempty"`
+	CircuitCooldownMs      int64             `json:"circuit_cooldown_ms,omitempty"`
+	CircuitTrips           uint64            `json:"circuit_trips,omitempty"`
+	ProbesTotal            uint64            `json:"probes_total,omitempty"`
+	ProbesSucceeded        uint64            `json:"probes_succeeded,omitempty"`
+	ProbeFailures          uint64            `json:"probe_failures,omitempty"`
+	ClientHasHealth        bool              `json:"client_has_health,omitempty"`
+	ClientHealthySessions  int               `json:"client_healthy_sessions,omitempty"`
+	ClientDegradedSessions int               `json:"client_degraded_sessions,omitempty"`
+	ClientTCPEvictions     uint64            `json:"client_tcp_evictions,omitempty"`
+	ClientThrottled        bool              `json:"client_throttled,omitempty"`
+	HasTCPInfo             bool              `json:"has_tcp_info"`
+	TCPLoopbackOnly        bool              `json:"tcp_loopback_only,omitempty"`
+	TCPCwndMedian          float64           `json:"tcp_cwnd_median,omitempty"`
+	TCPCwndMin             uint32            `json:"tcp_cwnd_min,omitempty"`
+	TCPRTTMsMedian         float64           `json:"tcp_rtt_ms_median,omitempty"`
+	TCPRTTMsMax            float64           `json:"tcp_rtt_ms_max,omitempty"`
+	TCPRTOMsMax            float64           `json:"tcp_rto_ms_max,omitempty"`
+	TCPUnackedSum          uint32            `json:"tcp_unacked_sum,omitempty"`
+	TCPRetransSum          uint32            `json:"tcp_retrans_sum,omitempty"`
+	TCPTotalRetransSum     uint64            `json:"tcp_total_retrans_sum,omitempty"`
+	TCPLostSum             uint32            `json:"tcp_lost_sum,omitempty"`
+	TCPMaxBackoff          uint8             `json:"tcp_max_backoff,omitempty"`
+	Sessions               []SessionSnapshot `json:"sessions,omitempty"`
 }
 
 // PathStatusReport is returned by GET /api/paths and rendered by GET /metrics.
@@ -207,7 +218,7 @@ func WritePrometheusMetrics(w io.Writer, report PathStatusReport) {
 	}
 	escapedRole := escapePromLabel(role)
 
-	fmt.Fprintln(w, "# HELP backhaul_active_priority_tier Lowest priority tier currently serving live sessions (0 if all paths are down).")
+	fmt.Fprintln(w, "# HELP backhaul_active_priority_tier Lowest priority tier currently serving healthy sessions (falls back to degraded tier if none healthy; 0 if all paths are down).")
 	fmt.Fprintln(w, "# TYPE backhaul_active_priority_tier gauge")
 	fmt.Fprintf(w, "backhaul_active_priority_tier{role=\"%s\"} %d\n", escapedRole, report.ActivePriorityTier)
 
@@ -334,6 +345,54 @@ func WritePrometheusMetrics(w io.Writer, report PathStatusReport) {
 			escapedRole, name, p.Priority, p.StallEvictions)
 		fmt.Fprintf(w, "backhaul_path_evictions_total{role=\"%s\",path=\"%s\",priority=\"%d\",reason=\"tcp_info\"} %d\n",
 			escapedRole, name, p.Priority, p.TCPEvictions)
+	}
+
+	fmt.Fprintln(w, "# HELP backhaul_path_circuit_open Whether the path circuit breaker is currently demoted (open or probing: 1=demoted, 0=healthy).")
+	fmt.Fprintln(w, "# TYPE backhaul_path_circuit_open gauge")
+	for _, p := range report.Paths {
+		if p.CircuitState == "" {
+			continue
+		}
+		open := 0
+		if p.CircuitState != "healthy" {
+			open = 1
+		}
+		fmt.Fprintf(w, "backhaul_path_circuit_open{role=\"%s\",path=\"%s\",priority=\"%d\"} %d\n",
+			escapedRole, escapePromLabel(p.Name), p.Priority, open)
+	}
+
+	fmt.Fprintln(w, "# HELP backhaul_path_circuit_trips_total Cumulative grey-failure circuit trips recorded on this path.")
+	fmt.Fprintln(w, "# TYPE backhaul_path_circuit_trips_total counter")
+	for _, p := range report.Paths {
+		if p.CircuitState == "" {
+			continue
+		}
+		fmt.Fprintf(w, "backhaul_path_circuit_trips_total{role=\"%s\",path=\"%s\",priority=\"%d\"} %d\n",
+			escapedRole, escapePromLabel(p.Name), p.Priority, p.CircuitTrips)
+	}
+
+	fmt.Fprintln(w, "# HELP backhaul_path_probes_total Cumulative completed synthetic data recovery probes executed on this path by result.")
+	fmt.Fprintln(w, "# TYPE backhaul_path_probes_total counter")
+	for _, p := range report.Paths {
+		if p.CircuitState == "" {
+			continue
+		}
+		name := escapePromLabel(p.Name)
+		fmt.Fprintf(w, "backhaul_path_probes_total{role=\"%s\",path=\"%s\",priority=\"%d\",result=\"ok\"} %d\n",
+			escapedRole, name, p.Priority, p.ProbesSucceeded)
+		fmt.Fprintf(w, "backhaul_path_probes_total{role=\"%s\",path=\"%s\",priority=\"%d\",result=\"failed\"} %d\n",
+			escapedRole, name, p.Priority, p.ProbeFailures)
+	}
+
+	fmt.Fprintln(w, "# HELP backhaul_path_client_throttled Whether client eviction-storm replenishment throttling is active on this path (1=throttled, 0=normal).")
+	fmt.Fprintln(w, "# TYPE backhaul_path_client_throttled gauge")
+	for _, p := range report.Paths {
+		th := 0
+		if p.ClientThrottled {
+			th = 1
+		}
+		fmt.Fprintf(w, "backhaul_path_client_throttled{role=\"%s\",path=\"%s\",priority=\"%d\"} %d\n",
+			escapedRole, escapePromLabel(p.Name), p.Priority, th)
 	}
 
 	fmt.Fprintln(w, "# HELP backhaul_path_errors_total Cumulative errors recorded on this path by type.")

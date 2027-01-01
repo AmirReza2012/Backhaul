@@ -25,6 +25,7 @@ const (
 
 type trackedSession struct {
 	id                uint64
+	clientSessionID   uint64
 	pathName          string
 	clientID          string
 	epoch             uint64
@@ -116,6 +117,7 @@ type serverPathState struct {
 	priority        int
 	weight          int
 	basePool        int
+	maxPool         int
 	clientID        string
 	epoch           uint64
 	controlConn     *websocket.Conn
@@ -129,6 +131,9 @@ type serverPathState struct {
 	lastScaleReq    time.Time
 	sessions        []*trackedSession
 	sessionRR       uint64
+	circuit         pathCircuit
+	hasClientHealth bool
+	clientHealth    utils.PathHealthSignal
 	totalStreams    atomic.Uint64
 	openErrors      atomic.Uint64
 	heartbeatErrors atomic.Uint64
@@ -137,13 +142,26 @@ type serverPathState struct {
 	tcpEvictions    atomic.Uint64
 }
 
+type probeTask struct {
+	pathName string
+	clientID string
+	epoch    uint64
+	gen      uint64
+	session  *trackedSession
+}
+
 type schedulerOptions struct {
-	scaleCooldown         time.Duration
-	stallCooldown         time.Duration
-	maxStallsBeforeEvict  int
-	tcpDegradedEvictTicks int
-	tcpProbe              func(net.Conn) network.TCPHealthInfo
-	onChange              func()
+	scaleCooldown          time.Duration
+	stallCooldown          time.Duration
+	maxStallsBeforeEvict   int
+	tcpDegradedEvictTicks  int
+	pathEvictionWindow     time.Duration
+	circuitBaseBackoff     time.Duration
+	circuitMaxBackoff      time.Duration
+	circuitStabilityWindow time.Duration
+	now                    func() time.Time
+	tcpProbe               func(net.Conn) network.TCPHealthInfo
+	onChange               func()
 }
 
 type pathScheduler struct {
@@ -156,6 +174,8 @@ type pathScheduler struct {
 	stallCooldown         time.Duration
 	maxStallsBeforeEvict  int32
 	tcpDegradedEvictTicks int32
+	circuitCfg            pathCircuitConfig
+	nowFn                 func() time.Time
 	tcpProbe              func(net.Conn) network.TCPHealthInfo
 	capacityCh            chan struct{}
 	onChange              func()
@@ -184,16 +204,42 @@ func newPathSchedulerWithOptions(opts schedulerOptions) *pathScheduler {
 	if opts.tcpProbe == nil {
 		opts.tcpProbe = network.ProbeTCPHealth
 	}
+	if opts.now == nil {
+		opts.now = time.Now
+	}
+	circuitCfg := normalizePathCircuitConfig(pathCircuitConfig{
+		evictionWindow:  opts.pathEvictionWindow,
+		baseBackoff:     opts.circuitBaseBackoff,
+		maxBackoff:      opts.circuitMaxBackoff,
+		stabilityWindow: opts.circuitStabilityWindow,
+	})
 	return &pathScheduler{
 		paths:                 make(map[string]*serverPathState),
 		scaleCooldown:         opts.scaleCooldown,
 		stallCooldown:         opts.stallCooldown,
 		maxStallsBeforeEvict:  int32(opts.maxStallsBeforeEvict),
 		tcpDegradedEvictTicks: int32(opts.tcpDegradedEvictTicks),
+		circuitCfg:            circuitCfg,
+		nowFn:                 opts.now,
 		tcpProbe:              opts.tcpProbe,
 		capacityCh:            make(chan struct{}, 1),
 		onChange:              opts.onChange,
 	}
+}
+
+func (sc *pathScheduler) now() time.Time {
+	return sc.nowFn()
+}
+
+func defaultServerMaxPool(basePool int) int {
+	if basePool < 1 {
+		basePool = 1
+	}
+	mp := basePool * 4
+	if mp < 32 {
+		mp = 32
+	}
+	return mp
 }
 
 func (sc *pathScheduler) capacityNotify() <-chan struct{} {
@@ -233,6 +279,8 @@ func (sc *pathScheduler) getOrCreateLocked(name string, priority, weight, basePo
 			priority: priority,
 			weight:   weight,
 			basePool: basePool,
+			maxPool:  defaultServerMaxPool(basePool),
+			circuit:  newPathCircuit(sc.circuitCfg),
 		}
 		sc.paths[name] = p
 	}
@@ -292,6 +340,17 @@ func (sc *pathScheduler) registerControl(
 		p.sessions = kept
 	}
 
+	if clientChanged {
+		p.circuit.reset()
+		p.hasClientHealth = false
+		p.clientHealth = utils.PathHealthSignal{}
+	} else if epochChanged {
+		// Same client process reconnected /channel: preserve open circuit state
+		// so a grey-failed path whose heartbeats bounced cannot flap back to tier 1
+		// without passing a synthetic data probe.
+		p.circuit.abortProbe(sc.now())
+	}
+
 	if priority > 0 {
 		p.priority = priority
 	}
@@ -300,6 +359,9 @@ func (sc *pathScheduler) registerControl(
 	}
 	if basePool > 0 {
 		p.basePool = basePool
+		if p.maxPool < basePool {
+			p.maxPool = defaultServerMaxPool(basePool)
+		}
 	}
 	if clientID != "" {
 		p.clientID = clientID
@@ -363,6 +425,78 @@ func (sc *pathScheduler) recordHeartbeat(state *serverPathState, sentUnixNano in
 	}
 }
 
+func (sc *pathScheduler) setPathMaxPool(name string, maxPool int) {
+	if maxPool <= 0 {
+		return
+	}
+	sc.mu.Lock()
+	if p, ok := sc.paths[name]; ok {
+		if maxPool < p.basePool {
+			maxPool = p.basePool
+		}
+		p.maxPool = maxPool
+	}
+	sc.mu.Unlock()
+}
+
+func (sc *pathScheduler) selectCapVictimLocked(p *serverPathState, nowNs int64) int {
+	if len(p.sessions) == 0 {
+		return -1
+	}
+	type victimScore struct {
+		penalized   int
+		strikes     int32
+		tcpDegraded int
+		inCooldown  int
+		idle        int
+		id          uint64
+	}
+	worse := func(a, b victimScore) bool {
+		if a.penalized != b.penalized {
+			return a.penalized > b.penalized
+		}
+		if a.strikes != b.strikes {
+			return a.strikes > b.strikes
+		}
+		if a.tcpDegraded != b.tcpDegraded {
+			return a.tcpDegraded > b.tcpDegraded
+		}
+		if a.inCooldown != b.inCooldown {
+			return a.inCooldown > b.inCooldown
+		}
+		if a.idle != b.idle {
+			return a.idle > b.idle
+		}
+		return a.id < b.id // oldest session first
+	}
+
+	bestIdx := 0
+	var bestScore victimScore
+	for i, ts := range p.sessions {
+		score := victimScore{
+			strikes: ts.consecutiveStalls.Load(),
+			id:      ts.id,
+		}
+		if ts.isPenalized(nowNs) {
+			score.penalized = 1
+		}
+		if ts.tcpDegraded.Load() {
+			score.tcpDegraded = 1
+		}
+		if ts.cooldownUntilNs.Load() > nowNs {
+			score.inCooldown = 1
+		}
+		if ts.activeStreams.Load() == 0 {
+			score.idle = 1
+		}
+		if i == 0 || worse(score, bestScore) {
+			bestIdx = i
+			bestScore = score
+		}
+	}
+	return bestIdx
+}
+
 func (sc *pathScheduler) addSession(
 	name, clientID string,
 	epoch uint64,
@@ -371,9 +505,25 @@ func (sc *pathScheduler) addSession(
 	sess *smux.Session,
 	maxStreams int,
 ) *trackedSession {
+	return sc.addSessionWithClientID(name, clientID, epoch, priority, weight, basePool, 0, 0, rawConn, sess, maxStreams)
+}
+
+func (sc *pathScheduler) addSessionWithClientID(
+	name, clientID string,
+	epoch uint64,
+	priority, weight, basePool, maxPool int,
+	clientSessionID uint64,
+	rawConn net.Conn,
+	sess *smux.Session,
+	maxStreams int,
+) *trackedSession {
 	if maxStreams < 1 {
 		maxStreams = 1
 	}
+
+	now := sc.now()
+	nowNs := now.UnixNano()
+	var capVictims []*trackedSession
 
 	sc.mu.Lock()
 	if sc.closed {
@@ -418,20 +568,46 @@ func (sc *pathScheduler) addSession(
 			p.epoch = epoch
 		}
 	}
+	if maxPool > 0 {
+		if maxPool < p.basePool {
+			maxPool = p.basePool
+		}
+		p.maxPool = maxPool
+	}
+	if p.maxPool <= 0 {
+		p.maxPool = defaultServerMaxPool(p.basePool)
+	}
+
+	sc.pruneClosedLocked()
+	for len(p.sessions) >= p.maxPool {
+		idx := sc.selectCapVictimLocked(p, nowNs)
+		if idx < 0 {
+			break
+		}
+		victim := p.sessions[idx]
+		victim.closed.Store(true)
+		p.sessions = append(p.sessions[:idx], p.sessions[idx+1:]...)
+		capVictims = append(capVictims, victim)
+	}
 
 	sc.nextSessionID++
 	ts := &trackedSession{
-		id:         sc.nextSessionID,
-		pathName:   p.name,
-		clientID:   clientID,
-		epoch:      epoch,
-		rawConn:    rawConn,
-		session:    sess,
-		maxStreams: int32(maxStreams),
+		id:              sc.nextSessionID,
+		clientSessionID: clientSessionID,
+		pathName:        p.name,
+		clientID:        clientID,
+		epoch:           epoch,
+		rawConn:         rawConn,
+		session:         sess,
+		maxStreams:      int32(maxStreams),
 	}
-	ts.lastIdleNs.Store(time.Now().UnixNano())
+	ts.lastIdleNs.Store(nowNs)
 	p.sessions = append(p.sessions, ts)
 	sc.mu.Unlock()
+
+	for _, victim := range capVictims {
+		go victim.forceClose()
+	}
 
 	sc.notifyCapacity()
 	sc.fireOnChange()
@@ -595,6 +771,8 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 		var scaleTargets []chan struct{}
 		if p != nil {
 			p.stallEvictions.Add(1)
+			healthyLeft := sc.countHealthySessionsLocked(p, now.UnixNano())
+			p.circuit.recordEviction(now, healthyLeft, p.basePool)
 			if len(p.sessions) == 0 {
 				sc.maybeQueueScaleLocked(p, now, &scaleTargets)
 			}
@@ -603,6 +781,7 @@ func (sc *pathScheduler) recordSessionStall(ts *trackedSession, now time.Time, f
 		ts.healthMu.Unlock()
 		sc.mu.Unlock()
 		go ts.forceClose()
+		sc.notifyCapacity()
 		sc.fireOnChange()
 		return stallRecordResult{
 			evicted:      true,
@@ -682,7 +861,7 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 		return nil, nil
 	}
 
-	now := time.Now()
+	now := sc.now()
 	nowNs := now.UnixNano()
 	var (
 		victims      []*trackedSession
@@ -700,7 +879,7 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 			}
 		}
 
-		evictedFromPath := false
+		evictedFromPath := 0
 		kept := p.sessions[:0]
 		for _, ts := range p.sessions {
 			out, ok := outcomes[ts]
@@ -720,7 +899,7 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 				ticks := ts.tcpDegradedTicks.Add(1)
 				if ticks >= sc.tcpDegradedEvictTicks && (healthyCount > 0 || ts.consecutiveStalls.Load() > 0) {
 					ts.closed.Store(true)
-					evictedFromPath = true
+					evictedFromPath++
 					p.tcpEvictions.Add(1)
 					victims = append(victims, ts)
 					evicted = append(evicted, evictedSessionInfo{
@@ -736,7 +915,7 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 			case network.TCPHealthSevere:
 				ts.tcpDegraded.Store(true)
 				ts.closed.Store(true)
-				evictedFromPath = true
+				evictedFromPath++
 				p.tcpEvictions.Add(1)
 				victims = append(victims, ts)
 				evicted = append(evicted, evictedSessionInfo{
@@ -748,8 +927,14 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 			}
 		}
 		p.sessions = kept
-		if evictedFromPath && len(p.sessions) == 0 {
-			sc.maybeQueueScaleLocked(p, now, &scaleTargets)
+		if evictedFromPath > 0 {
+			healthyLeft := sc.countHealthySessionsLocked(p, nowNs)
+			for i := 0; i < evictedFromPath; i++ {
+				p.circuit.recordEviction(now, healthyLeft, p.basePool)
+			}
+			if len(p.sessions) == 0 {
+				sc.maybeQueueScaleLocked(p, now, &scaleTargets)
+			}
 		}
 	}
 	sc.mu.Unlock()
@@ -763,15 +948,15 @@ func (sc *pathScheduler) probeSessionsHealth() ([]evictedSessionInfo, []chan str
 	return evicted, scaleTargets
 }
 
-// decaySurplusSessions safely drains and closes at most one idle surplus
-// session per path when a path has scaled above its baseline pool and has
-// been idle for at least idleThreshold. Because removal happens under sc.mu
-// while activeStreams == 0, acquireSession can never race a closing session.
+// decaySurplusSessions safely drains idle surplus sessions above basePool.
+// Idle penalized zombies above basePool are drained immediately regardless of
+// recent scale requests so half-dead sessions behind a proxy cannot linger;
+// healthy surplus sessions drain at most one per tick after idleThreshold.
 func (sc *pathScheduler) decaySurplusSessions(idleThreshold time.Duration) int {
 	if idleThreshold <= 0 {
 		return 0
 	}
-	now := time.Now()
+	now := sc.now()
 	nowNs := now.UnixNano()
 	var victims []*trackedSession
 
@@ -785,18 +970,33 @@ func (sc *pathScheduler) decaySurplusSessions(idleThreshold time.Duration) int {
 		if len(p.sessions) <= basePool {
 			continue
 		}
+
+		// Pass 1: always drain idle penalized surplus sessions above basePool.
+		surplus := len(p.sessions) - basePool
+		kept := p.sessions[:0]
+		for _, ts := range p.sessions {
+			if surplus > 0 && ts.activeStreams.Load() == 0 && ts.isPenalized(nowNs) {
+				ts.closed.Store(true)
+				victims = append(victims, ts)
+				surplus--
+				continue
+			}
+			kept = append(kept, ts)
+		}
+		p.sessions = kept
+
+		if len(p.sessions) <= basePool {
+			continue
+		}
 		if !p.lastScaleReq.IsZero() && now.Sub(p.lastScaleReq) < idleThreshold {
 			continue
 		}
+		// Pass 2: drain at most one idle healthy surplus session past idleThreshold.
 		victimIdx := -1
 		for i, ts := range p.sessions {
 			if ts.activeStreams.Load() == 0 && now.Sub(time.Unix(0, ts.lastIdleNs.Load())) >= idleThreshold {
-				if victimIdx == -1 || ts.isPenalized(nowNs) {
-					victimIdx = i
-					if ts.isPenalized(nowNs) {
-						break
-					}
-				}
+				victimIdx = i
+				break
 			}
 		}
 		if victimIdx >= 0 {
@@ -815,6 +1015,196 @@ func (sc *pathScheduler) decaySurplusSessions(idleThreshold time.Duration) int {
 		sc.fireOnChange()
 	}
 	return len(victims)
+}
+
+// recordClientSessionEvict immediately removes and force-closes sessions
+// identified by clientSessionIDs (eliminating zombies behind local proxies even
+// when WAN FINs are dropped). Only accepts notices from the currently active
+// control connection conn so superseded control loops cannot mutate a new client.
+func (sc *pathScheduler) recordClientSessionEvict(pathName string, conn *websocket.Conn, clientSessionIDs []uint64, reason utils.EvictReason, now time.Time) (removed int, tripped bool) {
+	if len(clientSessionIDs) == 0 {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = sc.now()
+	}
+	nowNs := now.UnixNano()
+
+	idSet := make(map[uint64]struct{}, len(clientSessionIDs))
+	for _, id := range clientSessionIDs {
+		if id > 0 {
+			idSet[id] = struct{}{}
+		}
+	}
+
+	var victims []*trackedSession
+	sc.mu.Lock()
+	p, ok := sc.paths[pathName]
+	if !ok || p.controlConn != conn {
+		sc.mu.Unlock()
+		return 0, false
+	}
+
+	if len(idSet) > 0 && len(p.sessions) > 0 {
+		kept := p.sessions[:0]
+		for _, ts := range p.sessions {
+			if _, hit := idSet[ts.clientSessionID]; hit {
+				ts.closed.Store(true)
+				victims = append(victims, ts)
+				continue
+			}
+			kept = append(kept, ts)
+		}
+		p.sessions = kept
+	}
+	removed = len(victims)
+
+	if reason == utils.EvictReasonTCPSevere || reason == utils.EvictReasonTCPDegraded {
+		healthyLeft := sc.countHealthySessionsLocked(p, nowNs)
+		for range clientSessionIDs {
+			if p.circuit.recordEviction(now, healthyLeft, p.basePool) {
+				tripped = true
+			}
+		}
+	}
+	sc.mu.Unlock()
+
+	for _, ts := range victims {
+		go ts.forceClose()
+	}
+	if removed > 0 || tripped {
+		sc.notifyCapacity()
+		sc.fireOnChange()
+	}
+	return removed, tripped
+}
+
+func (sc *pathScheduler) countHealthySessionsLocked(p *serverPathState, nowNs int64) int {
+	n := 0
+	for _, ts := range p.sessions {
+		if !ts.closed.Load() && !ts.isPenalized(nowNs) {
+			n++
+		}
+	}
+	return n
+}
+
+// recordClientPathHealth ingests client-reported WAN TCP_INFO state for a path
+// from its active control connection conn and trips the path circuit
+// immediately when WAN collapse is reported.
+func (sc *pathScheduler) recordClientPathHealth(pathName string, conn *websocket.Conn, h utils.PathHealthSignal, now time.Time) bool {
+	if now.IsZero() {
+		now = sc.now()
+	}
+	sc.mu.Lock()
+	p, ok := sc.paths[pathName]
+	if !ok || p.controlConn != conn {
+		sc.mu.Unlock()
+		return false
+	}
+	p.hasClientHealth = true
+	p.clientHealth = h
+	tripped := p.circuit.recordClientHealth(now, h, p.basePool)
+	sc.mu.Unlock()
+
+	if tripped {
+		sc.notifyCapacity()
+		sc.fireOnChange()
+	}
+	return tripped
+}
+
+// takeDueProbes returns at most one synthetic probe task per demoted path whose
+// backoff cooldown has elapsed. If a due demoted path currently has 0 live
+// sessions, queues a single scale-up request so the client dials a probe socket.
+func (sc *pathScheduler) takeDueProbes(now time.Time) ([]probeTask, []chan struct{}) {
+	if now.IsZero() {
+		now = sc.now()
+	}
+	nowNs := now.UnixNano()
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	sc.pruneClosedLocked()
+
+	var (
+		tasks        []probeTask
+		scaleTargets []chan struct{}
+	)
+	for _, p := range sc.paths {
+		if !p.controlUp || !p.circuit.shouldStartProbe(now) {
+			continue
+		}
+		if len(p.sessions) == 0 {
+			sc.maybeQueueScaleLocked(p, now, &scaleTargets)
+			continue
+		}
+
+		// Prefer the newest unpenalized session for probing; fall back to newest session.
+		var chosen *trackedSession
+		for i := len(p.sessions) - 1; i >= 0; i-- {
+			if !p.sessions[i].isPenalized(nowNs) {
+				chosen = p.sessions[i]
+				break
+			}
+		}
+		if chosen == nil {
+			chosen = p.sessions[len(p.sessions)-1]
+		}
+		gen := p.circuit.markProbeStarted()
+		tasks = append(tasks, probeTask{
+			pathName: p.name,
+			clientID: p.clientID,
+			epoch:    p.epoch,
+			gen:      gen,
+			session:  chosen,
+		})
+	}
+	return tasks, scaleTargets
+}
+
+// completeProbe applies the outcome of a synthetic data probe if and only if
+// the probe generation, clientID, and epoch are still current. A probe passes
+// only when the bidirectional transfer succeeded AND the client reported
+// TCPHealthHealthy after completion; failed probes evict the probed session and
+// double the path's recovery backoff.
+func (sc *pathScheduler) completeProbe(task probeTask, passed bool, tcpLevel network.TCPHealthLevel, now time.Time) (promoted bool, nextBackoff time.Duration) {
+	if now.IsZero() {
+		now = sc.now()
+	}
+
+	var victim *trackedSession
+	sc.mu.Lock()
+	p, ok := sc.paths[task.pathName]
+	if !ok || p.clientID != task.clientID || (task.epoch > 0 && p.epoch != task.epoch) {
+		sc.mu.Unlock()
+		return false, 0
+	}
+
+	probeOK := passed && tcpLevel == network.TCPHealthHealthy && task.session != nil && !task.session.closed.Load()
+	applied, promoted, nextBackoff := p.circuit.recordProbeResult(now, task.gen, probeOK, p.clientHealth.TotalTCPEvictions)
+	if !applied {
+		sc.mu.Unlock()
+		return false, 0
+	}
+	if probeOK {
+		task.session.tcpDegraded.Store(false)
+		task.session.tcpDegradedTicks.Store(0)
+		task.session.recordRemoteProgress(now.UnixNano())
+	} else if task.session != nil && !task.session.closed.Load() {
+		task.session.closed.Store(true)
+		sc.removeSessionLocked(task.session)
+		victim = task.session
+	}
+	sc.mu.Unlock()
+
+	if victim != nil {
+		go victim.forceClose()
+	}
+	sc.notifyCapacity()
+	sc.fireOnChange()
+	return promoted, nextBackoff
 }
 
 func (sc *pathScheduler) recordStreamOpened(pathName string) {
@@ -862,12 +1252,13 @@ func (sc *pathScheduler) selectSessionLocked(p *serverPathState, nowNs int64) (
 	best *trackedSession,
 	bestIdx int,
 	healthy bool,
+	hasHealthySession bool,
 	pathActive int32,
 	pathMax int32,
 ) {
 	n := len(p.sessions)
 	if n == 0 {
-		return nil, -1, false, 0, 0
+		return nil, -1, false, false, 0, 0
 	}
 
 	start := int(p.sessionRR % uint64(n))
@@ -908,11 +1299,16 @@ func (sc *pathScheduler) selectSessionLocked(p *serverPathState, nowNs int64) (
 		pathActive += active
 		pathMax += ts.maxStreams
 
+		penalized := ts.isPenalized(nowNs)
+		if !penalized {
+			hasHealthySession = true
+		}
+
 		if active >= ts.maxStreams {
 			continue
 		}
 
-		if !ts.isPenalized(nowNs) {
+		if !penalized {
 			if best == nil {
 				best = ts
 				bestIdx = idx
@@ -947,17 +1343,18 @@ func (sc *pathScheduler) selectSessionLocked(p *serverPathState, nowNs int64) (
 	}
 
 	if best != nil {
-		return best, bestIdx, true, pathActive, pathMax
+		return best, bestIdx, true, hasHealthySession, pathActive, pathMax
 	}
-	return bestFallback, bestFallbackIdx, false, pathActive, pathMax
+	return bestFallback, bestFallbackIdx, false, hasHealthySession, pathActive, pathMax
 }
 
 // acquireSession selects a live session from the highest-priority (lowest priority number)
 // healthy tier with available stream capacity, skipping any paths in excludePaths.
 // Within each path, sessions are selected via round-robin across non-penalized
-// sessions (falling back to the least-penalized session if all are degraded).
-// When a higher-priority tier is saturated, it queues scale-up requests on that tier and
-// (when spillover is true) spills over to the next healthy priority tier.
+// sessions. An unhealthy tier (0 healthy sessions or circuit-open) is skipped even
+// when spillover is false so traffic fails over to a healthy lower-priority tier;
+// healthy saturation still honors spillover=false by holding and scaling up.
+// If no healthy tier exists anywhere, falls back to the least-penalized session.
 func (sc *pathScheduler) acquireSession(spillover bool, excludePaths map[string]struct{}) (*trackedSession, []chan struct{}, acquireResult) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -985,9 +1382,38 @@ func (sc *pathScheduler) acquireSession(spillover bool, excludePaths map[string]
 	}
 	sort.Ints(tiers)
 
-	now := time.Now()
+	now := sc.now()
 	nowNs := now.UnixNano()
 	var scaleTargets []chan struct{}
+
+	type pathChoice struct {
+		path          *serverPathState
+		bestSession   *trackedSession
+		bestIdx       int
+		healthy       bool
+		activeStreams int32
+		maxStreams    int32
+		loadRatio     float64
+	}
+
+	pickChoice := func(pool []pathChoice) pathChoice {
+		startIdx := int(sc.rrCounter % uint64(len(pool)))
+		chosen := pool[startIdx]
+		for offset := 1; offset < len(pool); offset++ {
+			cand := pool[(startIdx+offset)%len(pool)]
+			if cand.loadRatio+1e-9 < chosen.loadRatio {
+				chosen = cand
+			}
+		}
+		sc.rrCounter++
+		return chosen
+	}
+
+	var (
+		nonDemotedFallback  []pathChoice
+		demotedFallback     []pathChoice
+		hadHealthySaturated bool
+	)
 
 	for _, prio := range tiers {
 		candidates := tiersMap[prio]
@@ -996,90 +1422,114 @@ func (sc *pathScheduler) acquireSession(spillover bool, excludePaths map[string]
 			return candidates[i].name < candidates[j].name
 		})
 
-		type pathChoice struct {
-			path          *serverPathState
-			bestSession   *trackedSession
-			bestIdx       int
-			healthy       bool
-			activeStreams int32
-			maxStreams    int32
-			loadRatio     float64
-		}
+		var (
+			healthyAvailable      []*pathChoice
+			healthySaturated      []*serverPathState
+			tierNonDemotedDegrade []pathChoice
+			tierDemotedDegrade    []pathChoice
+		)
 
-		var available []pathChoice
 		for _, p := range candidates {
-			bestSess, bestIdx, healthy, pathActive, pathMax := sc.selectSessionLocked(p, nowNs)
-			if bestSess != nil {
-				w := p.weight
-				if w < 1 {
-					w = 1
-				}
-				available = append(available, pathChoice{
+			bestSess, bestIdx, healthy, hasHealthySession, pathActive, pathMax := sc.selectSessionLocked(p, nowNs)
+			w := p.weight
+			if w < 1 {
+				w = 1
+			}
+			demoted := p.circuit.isDemoted()
+			if !demoted && bestSess != nil && healthy {
+				choice := pathChoice{
 					path:          p,
 					bestSession:   bestSess,
 					bestIdx:       bestIdx,
-					healthy:       healthy,
+					healthy:       true,
 					activeStreams: pathActive,
 					maxStreams:    pathMax,
 					loadRatio:     float64(pathActive) / float64(w),
-				})
+				}
+				healthyAvailable = append(healthyAvailable, &choice)
+			} else if !demoted && hasHealthySession {
+				healthySaturated = append(healthySaturated, p)
+			} else if bestSess != nil {
+				choice := pathChoice{
+					path:          p,
+					bestSession:   bestSess,
+					bestIdx:       bestIdx,
+					healthy:       false,
+					activeStreams: pathActive,
+					maxStreams:    pathMax,
+					loadRatio:     float64(pathActive) / float64(w),
+				}
+				if demoted {
+					tierDemotedDegrade = append(tierDemotedDegrade, choice)
+				} else {
+					tierNonDemotedDegrade = append(tierNonDemotedDegrade, choice)
+				}
 			}
 		}
 
-		if len(available) > 0 {
-			pool := available
-			hasHealthyPath := false
-			for _, c := range available {
-				if c.healthy {
-					hasHealthyPath = true
-					break
-				}
+		if len(healthyAvailable) > 0 {
+			pool := make([]pathChoice, len(healthyAvailable))
+			for i, c := range healthyAvailable {
+				pool[i] = *c
 			}
-			if hasHealthyPath {
-				healthyOnly := make([]pathChoice, 0, len(available))
-				for _, c := range available {
-					if c.healthy {
-						healthyOnly = append(healthyOnly, c)
-					}
-				}
-				pool = healthyOnly
-			}
-
-			// Pick minimum weighted load; rotate start index with rrCounter on ties.
-			startIdx := int(sc.rrCounter % uint64(len(pool)))
-			chosen := pool[startIdx]
-			for offset := 1; offset < len(pool); offset++ {
-				cand := pool[(startIdx+offset)%len(pool)]
-				if cand.loadRatio+1e-9 < chosen.loadRatio {
-					chosen = cand
-				}
-			}
-			sc.rrCounter++
+			chosen := pickChoice(pool)
 			chosen.path.sessionRR = uint64((chosen.bestIdx + 1) % len(chosen.path.sessions))
 
 			chosen.bestSession.activeStreams.Add(1)
 			chosen.bestSession.lastIdleNs.Store(nowNs)
 			newActive := chosen.activeStreams + 1
-			if !chosen.healthy || newActive >= chosen.maxStreams || newActive*4 >= chosen.maxStreams*3 {
+			if newActive >= chosen.maxStreams || newActive*4 >= chosen.maxStreams*3 {
 				sc.maybeQueueScaleLocked(chosen.path, now, &scaleTargets)
 			}
 			return chosen.bestSession, scaleTargets, acquireOK
 		}
 
-		// Every live path in this tier is saturated: ask all of them to scale up.
-		for _, p := range candidates {
-			sc.maybeQueueScaleLocked(p, now, &scaleTargets)
+		if len(healthySaturated) > 0 {
+			hadHealthySaturated = true
+			for _, p := range healthySaturated {
+				sc.maybeQueueScaleLocked(p, now, &scaleTargets)
+			}
+			if !spillover {
+				return nil, scaleTargets, acquireSaturated
+			}
+			continue
 		}
-		if !spillover {
-			return nil, scaleTargets, acquireSaturated
+
+		// Every path in this tier is unhealthy: skip it without spamming SG_Chan,
+		// preferring non-demoted fallback paths over circuit-open ones if no healthy tier exists.
+		if len(nonDemotedFallback) == 0 && len(tierNonDemotedDegrade) > 0 {
+			nonDemotedFallback = tierNonDemotedDegrade
 		}
+		if len(demotedFallback) == 0 && len(tierDemotedDegrade) > 0 {
+			demotedFallback = tierDemotedDegrade
+		}
+	}
+
+	if hadHealthySaturated {
+		return nil, scaleTargets, acquireSaturated
+	}
+
+	fallbackPool := nonDemotedFallback
+	if len(fallbackPool) == 0 {
+		fallbackPool = demotedFallback
+	}
+	if len(fallbackPool) > 0 {
+		chosen := pickChoice(fallbackPool)
+		chosen.path.sessionRR = uint64((chosen.bestIdx + 1) % len(chosen.path.sessions))
+
+		chosen.bestSession.activeStreams.Add(1)
+		chosen.bestSession.lastIdleNs.Store(nowNs)
+		if !chosen.path.circuit.isDemoted() {
+			sc.maybeQueueScaleLocked(chosen.path, now, &scaleTargets)
+		}
+		return chosen.bestSession, scaleTargets, acquireOK
 	}
 
 	return nil, scaleTargets, acquireSaturated
 }
 
 func (sc *pathScheduler) snapshot() web.PathStatusReport {
-	now := time.Now()
+	now := sc.now()
 	nowNs := now.UnixNano()
 
 	type capturedPath struct {
@@ -1098,6 +1548,10 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 		stalledStreams  uint64
 		stallEvictions  uint64
 		tcpEvictions    uint64
+		circuit         pathCircuitSnapshot
+		demoted         bool
+		hasClientHealth bool
+		clientHealth    utils.PathHealthSignal
 		sessions        []*trackedSession
 	}
 
@@ -1123,13 +1577,18 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 			stalledStreams:  p.stalledStreams.Load(),
 			stallEvictions:  p.stallEvictions.Load(),
 			tcpEvictions:    p.tcpEvictions.Load(),
+			circuit:         p.circuit.snapshot(now),
+			demoted:         p.circuit.isDemoted(),
+			hasClientHealth: p.hasClientHealth,
+			clientHealth:    p.clientHealth,
 			sessions:        sessCopy,
 		})
 	}
 	sc.mu.Unlock()
 
 	snapshots := make([]web.PathSnapshot, 0, len(captured))
-	activeTier := 0
+	healthyTier := 0
+	fallbackTier := 0
 
 	for _, p := range captured {
 		var activeStreams, maxStreams int32
@@ -1201,16 +1660,6 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 		liveSessions := len(p.sessions)
 		up := p.controlUp && liveSessions > 0
 
-		state := "down"
-		if up {
-			state = "up"
-			if activeTier == 0 || p.priority < activeTier {
-				activeTier = p.priority
-			}
-		} else if p.controlUp || liveSessions > 0 {
-			state = "degraded"
-		}
-
 		var hbAgeMs int64 = -1
 		if !p.lastHeartbeat.IsZero() {
 			hbAgeMs = now.Sub(p.lastHeartbeat).Milliseconds()
@@ -1220,30 +1669,64 @@ func (sc *pathScheduler) snapshot() web.PathStatusReport {
 		}
 
 		snap := web.PathSnapshot{
-			Name:               p.name,
-			Priority:           p.priority,
-			Weight:             p.weight,
-			State:              state,
-			Up:                 up,
-			ControlUp:          p.controlUp,
-			ActiveSessions:     liveSessions,
-			TargetPool:         p.basePool,
-			ActiveStreams:      int(activeStreams),
-			MaxStreams:         int(maxStreams),
-			HasRTT:             p.hasRTT,
-			LastRTTMs:          p.lastRTTMs,
-			EWMARTTMs:          p.ewmaRTTMs,
-			LastHeartbeatAgeMs: hbAgeMs,
-			TotalStreams:       p.totalStreams,
-			OpenErrors:         p.openErrors,
-			HeartbeatErrors:    p.heartbeatErrors,
-			StalledStreams:     p.stalledStreams,
-			StallEvictions:     p.stallEvictions,
-			TCPEvictions:       p.tcpEvictions,
-			Sessions:           sessionSnaps,
+			Name:                   p.name,
+			Priority:               p.priority,
+			Weight:                 p.weight,
+			Up:                     up,
+			ControlUp:              p.controlUp,
+			ActiveSessions:         liveSessions,
+			TargetPool:             p.basePool,
+			ActiveStreams:          int(activeStreams),
+			MaxStreams:             int(maxStreams),
+			HasRTT:                 p.hasRTT,
+			LastRTTMs:              p.lastRTTMs,
+			EWMARTTMs:              p.ewmaRTTMs,
+			LastHeartbeatAgeMs:     hbAgeMs,
+			TotalStreams:           p.totalStreams,
+			OpenErrors:             p.openErrors,
+			HeartbeatErrors:        p.heartbeatErrors,
+			StalledStreams:         p.stalledStreams,
+			StallEvictions:         p.stallEvictions,
+			TCPEvictions:           p.tcpEvictions,
+			CircuitState:           p.circuit.state,
+			CircuitCooldownMs:      p.circuit.cooldownMs,
+			CircuitTrips:           p.circuit.trips,
+			ProbesTotal:            p.circuit.probesTotal,
+			ProbesSucceeded:        p.circuit.probesSucceeded,
+			ProbeFailures:          p.circuit.probeFails,
+			ClientHasHealth:        p.hasClientHealth,
+			ClientHealthySessions:  int(p.clientHealth.HealthySessions),
+			ClientDegradedSessions: int(p.clientHealth.DegradedSessions),
+			ClientTCPEvictions:     p.clientHealth.TotalTCPEvictions,
+			ClientThrottled:        p.clientHealth.Throttled,
+			Sessions:               sessionSnaps,
 		}
 		web.SummarizeSessions(&snap)
+
+		state := "down"
+		if up {
+			if fallbackTier == 0 || p.priority < fallbackTier {
+				fallbackTier = p.priority
+			}
+			if !p.demoted && snap.HealthySessions > 0 {
+				state = "up"
+				if healthyTier == 0 || p.priority < healthyTier {
+					healthyTier = p.priority
+				}
+			} else {
+				state = "degraded"
+			}
+		} else if p.controlUp || liveSessions > 0 {
+			state = "degraded"
+		}
+		snap.State = state
+
 		snapshots = append(snapshots, snap)
+	}
+
+	activeTier := healthyTier
+	if activeTier == 0 {
+		activeTier = fallbackTier
 	}
 
 	sort.Slice(snapshots, func(i, j int) bool {

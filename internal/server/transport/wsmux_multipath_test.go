@@ -1,6 +1,7 @@
 package transport_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -28,6 +29,7 @@ import (
 	"github.com/musix/backhaul/config"
 	clienttransport "github.com/musix/backhaul/internal/client/transport"
 	servertransport "github.com/musix/backhaul/internal/server/transport"
+	"github.com/musix/backhaul/internal/utils/network"
 	"github.com/musix/backhaul/internal/web"
 	"github.com/sirupsen/logrus"
 )
@@ -2034,4 +2036,426 @@ func TestWSMuxHealthySessionNotEvictedByFalsePositives(t *testing.T) {
 		t.Fatalf("healthy session was falsely evicted or expanded (closed=%v, totalTunnels=%d)", proxy.TunnelClosed(0), proxy.TotalTunnels())
 	}
 	echoRoundTrip(t, echoFwd, []byte("still-on-original-session"))
+}
+
+// greyFailProxy simulates a local TLS/SNI proxy (like nginx) fronting a path
+// experiencing WAN grey failure: /channel control traffic and fresh /tunnel
+// HTTP 101 + ready-byte handshakes always succeed, while /tunnel smux data
+// traffic stalls whenever greyFailed is true.
+type greyFailProxy struct {
+	addr       string
+	ln         net.Listener
+	targetAddr string
+	greyFailed atomic.Bool
+	tunnelHits atomic.Int64
+}
+
+func newGreyFailProxy(t *testing.T, targetAddr string) *greyFailProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen greyFailProxy: %v", err)
+	}
+	p := &greyFailProxy{
+		addr:       ln.Addr().String(),
+		ln:         ln,
+		targetAddr: targetAddr,
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go p.serve()
+	return p
+}
+
+func (p *greyFailProxy) SetGreyFailed(v bool) {
+	p.greyFailed.Store(v)
+}
+
+func (p *greyFailProxy) serve() {
+	for {
+		c, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		go p.handleConn(c)
+	}
+}
+
+func (p *greyFailProxy) handleConn(src net.Conn) {
+	defer src.Close()
+	dst, err := net.DialTimeout("tcp", p.targetAddr, 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer dst.Close()
+
+	// Peek the HTTP request line + headers to distinguish /channel from /tunnel.
+	br := bufio.NewReader(src)
+	var reqBuf bytes.Buffer
+	isTunnel := false
+	for i := 0; i < 64; i++ {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if i == 0 && strings.Contains(line, " /tunnel") {
+			isTunnel = true
+		}
+		reqBuf.WriteString(line)
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	if _, err := dst.Write(reqBuf.Bytes()); err != nil {
+		return
+	}
+
+	if !isTunnel {
+		// /channel always passes freely (reproducing small heartbeats succeeding during grey failure).
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(dst, br)
+			_ = dst.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(src, dst)
+			_ = src.Close()
+		}()
+		wg.Wait()
+		return
+	}
+
+	p.tunnelHits.Add(1)
+
+	// Relay HTTP 101 response from server to client.
+	dstBr := bufio.NewReader(dst)
+	var respBuf bytes.Buffer
+	for i := 0; i < 64; i++ {
+		line, err := dstBr.ReadString('\n')
+		if err != nil {
+			return
+		}
+		respBuf.WriteString(line)
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	if _, err := src.Write(respBuf.Bytes()); err != nil {
+		return
+	}
+
+	// Relay the 1-byte TunnelReadyByte so fresh /tunnel sessions always finish handshake
+	// and register as "healthy" on the server (the exact fresh-session honeymoon trap).
+	var ready [1]byte
+	if _, err := io.ReadFull(br, ready[:]); err != nil {
+		return
+	}
+	if _, err := dst.Write(ready[:]); err != nil {
+		return
+	}
+
+	// Copy smux data; when greyFailed is true, silently blackhole data frames while
+	// keeping both TCP sides open (simulating nginx holding loopback open during WAN stalls).
+	copyWithGreyFail := func(w net.Conn, r io.Reader) {
+		buf := make([]byte, 16*1024)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				if p.greyFailed.Load() {
+					continue
+				}
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		copyWithGreyFail(dst, br)
+		_ = dst.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		copyWithGreyFail(src, dstBr)
+		_ = src.Close()
+	}()
+	wg.Wait()
+}
+
+func TestWSMuxGreyFailurePriorityFailoverAndSyntheticProbeRecovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:               "127.0.0.1:0",
+		Token:                  "grey-fail-token",
+		Ports:                  []string{"127.0.0.1:0=" + echoAddr},
+		Nodelay:                true,
+		KeepAlive:              10 * time.Second,
+		Heartbeat:              200 * time.Millisecond,
+		HeartbeatTimeout:       2 * time.Second,
+		Spillover:              false, // Critical: spillover disabled, yet grey-failure MUST fail over!
+		ScaleCooldown:          50 * time.Millisecond,
+		DecayInterval:          200 * time.Millisecond,
+		MuxCon:                 8,
+		MuxVersion:             2,
+		Mode:                   config.WSMUX,
+		StallThreshold:         120 * time.Millisecond,
+		StallCooldown:          150 * time.Millisecond,
+		MaxStallsBeforeEvict:   2,
+		HealthProbeInterval:    100 * time.Millisecond,
+		PathEvictionWindow:     30 * time.Second,
+		CircuitBaseBackoff:     350 * time.Millisecond,
+		CircuitMaxBackoff:      1400 * time.Millisecond,
+		CircuitStabilityWindow: 2 * time.Second,
+		ProbeInterval:          80 * time.Millisecond,
+		ProbeTimeout:           400 * time.Millisecond,
+		ProbePayloadBytes:      16 * 1024,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	greyProxy := newGreyFailProxy(t, srv.TunnelAddr())
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:             "grey-fail-token",
+		Nodelay:           true,
+		KeepAlive:         10 * time.Second,
+		RetryInterval:     100 * time.Millisecond,
+		DialTimeOut:       2 * time.Second,
+		ReplenishInterval: 100 * time.Millisecond,
+		MuxVersion:        2,
+		Mode:              config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{
+				Name:           "mlv-ip1",
+				RemoteAddr:     greyProxy.addr,
+				Priority:       1,
+				Weight:         1,
+				ConnectionPool: 3,
+				MaxPool:        6,
+			},
+			{
+				Name:           "mlv-ip2",
+				RemoteAddr:     srv.TunnelAddr(),
+				Priority:       2,
+				Weight:         1,
+				ConnectionPool: 1,
+				MaxPool:        6,
+			},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "both paths up on tier 1", func() bool {
+		rep := srv.PathStatus()
+		p1, ok1 := findPath(rep, "mlv-ip1")
+		p2, ok2 := findPath(rep, "mlv-ip2")
+		return ok1 && ok2 && p1.Up && p1.ActiveSessions == 3 && p2.Up && p2.ActiveSessions == 1 && rep.ActivePriorityTier == 1
+	})
+
+	forwardAddr := srv.LocalAddrs()[0]
+
+	// Phase 1: Healthy primary serves traffic; standby carries 0 streams.
+	for i := 0; i < 4; i++ {
+		echoRoundTrip(t, forwardAddr, []byte(fmt.Sprintf("healthy-%d", i)))
+	}
+	if p2, _ := findPath(srv.PathStatus(), "mlv-ip2"); p2.TotalStreams != 0 {
+		t.Fatalf("expected standby mlv-ip2 to carry 0 streams while primary is healthy, got %d", p2.TotalStreams)
+	}
+
+	// Phase 2: Primary enters grey failure (/channel and fresh /tunnel handshakes still succeed, data stalls).
+	greyProxy.SetGreyFailed(true)
+
+	// Drive sequential requests until primary's circuit trips open and tier 2 takes over cleanly.
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = tryEchoRoundTrip(forwardAddr, []byte("probe-during-grey-fail"), 220*time.Millisecond)
+		rep := srv.PathStatus()
+		p1, _ := findPath(rep, "mlv-ip1")
+		if rep.ActivePriorityTier == 2 && p1.CircuitState != "healthy" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	rep := srv.PathStatus()
+	p1, _ := findPath(rep, "mlv-ip1")
+	if rep.ActivePriorityTier != 2 || p1.CircuitState == "healthy" || !p1.ControlUp {
+		t.Fatalf("expected failover to tier 2 with mlv-ip1 demoted while controlUp=true, got tier=%d p1=%+v", rep.ActivePriorityTier, p1)
+	}
+	if p1.ActiveSessions > 6 {
+		t.Fatalf("server session cap violated on grey-failed mlv-ip1: active=%d > max_pool=6", p1.ActiveSessions)
+	}
+
+	// All user traffic now flows 100% cleanly on standby mlv-ip2 while synthetic probes fail in background.
+	for i := 0; i < 6; i++ {
+		if err := tryEchoRoundTrip(forwardAddr, []byte(fmt.Sprintf("standby-%d", i)), 1*time.Second); err != nil {
+			t.Fatalf("expected 100%% success on tier 2 during primary grey failure (iter %d): %v", i, err)
+		}
+	}
+	waitFor(t, 4*time.Second, "at least one synthetic probe fails while primary stays grey-failed", func() bool {
+		p1, _ := findPath(srv.PathStatus(), "mlv-ip1")
+		return p1.ProbeFailures >= 1 && p1.CircuitState != "healthy"
+	})
+
+	// Phase 3: Primary recovers -> synthetic data probe heals mlv-ip1 without sacrificing user traffic,
+	// and traffic automatically fails back to priority tier 1.
+	greyProxy.SetGreyFailed(false)
+
+	waitFor(t, 6*time.Second, "synthetic probe promotes mlv-ip1 back to healthy tier 1", func() bool {
+		rep := srv.PathStatus()
+		p1, ok := findPath(rep, "mlv-ip1")
+		return ok && rep.ActivePriorityTier == 1 && p1.CircuitState == "healthy" && p1.State == "up"
+	})
+
+	p1Before, _ := findPath(srv.PathStatus(), "mlv-ip1")
+	for i := 0; i < 4; i++ {
+		echoRoundTrip(t, forwardAddr, []byte(fmt.Sprintf("recovered-%d", i)))
+	}
+	p1After, _ := findPath(srv.PathStatus(), "mlv-ip1")
+	if p1After.TotalStreams <= p1Before.TotalStreams {
+		t.Fatalf("expected traffic to fail back to mlv-ip1 after synthetic probe recovery (before=%d after=%d)",
+			p1Before.TotalStreams, p1After.TotalStreams)
+	}
+}
+
+func TestWSMuxClientTCPInfoFailoverAndZombieEvictionBehindProxy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:               "127.0.0.1:0",
+		Token:                  "client-tcp-token",
+		Ports:                  []string{"127.0.0.1:0=" + echoAddr},
+		Nodelay:                true,
+		KeepAlive:              10 * time.Second,
+		Heartbeat:              200 * time.Millisecond,
+		HeartbeatTimeout:       2 * time.Second,
+		Spillover:              false,
+		ScaleCooldown:          50 * time.Millisecond,
+		MuxCon:                 8,
+		MuxVersion:             2,
+		Mode:                   config.WSMUX,
+		HealthProbeInterval:    100 * time.Millisecond,
+		PathEvictionWindow:     30 * time.Second,
+		CircuitBaseBackoff:     350 * time.Millisecond,
+		CircuitMaxBackoff:      1200 * time.Millisecond,
+		CircuitStabilityWindow: 2 * time.Second,
+		ProbeInterval:          80 * time.Millisecond,
+		ProbeTimeout:           500 * time.Millisecond,
+		ProbePayloadBytes:      16 * 1024,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	greyProxy := newGreyFailProxy(t, srv.TunnelAddr())
+
+	var primarySevere atomic.Bool
+	clientTCPProbe := func(raw net.Conn) network.TCPHealthInfo {
+		if raw != nil && raw.RemoteAddr() != nil && raw.RemoteAddr().String() == greyProxy.addr {
+			if primarySevere.Load() {
+				return network.TCPHealthInfo{
+					Supported: true, Established: true, Loopback: false,
+					RTO: 6 * time.Second, RTT: 1500 * time.Millisecond,
+					SndCwnd: 1, Unacked: 3, Retrans: 2, TotalRetrans: 25, Lost: 2, Backoff: 3,
+				}
+			}
+			return network.TCPHealthInfo{
+				Supported: true, Established: true, Loopback: false,
+				RTO: 240 * time.Millisecond, RTT: 40 * time.Millisecond, SndCwnd: 20,
+			}
+		}
+		return network.TCPHealthInfo{
+			Supported: true, Established: true, Loopback: false,
+			RTO: 240 * time.Millisecond, RTT: 40 * time.Millisecond, SndCwnd: 20,
+		}
+	}
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:               "client-tcp-token",
+		Nodelay:             true,
+		KeepAlive:           10 * time.Second,
+		RetryInterval:       100 * time.Millisecond,
+		DialTimeOut:         2 * time.Second,
+		ReplenishInterval:   80 * time.Millisecond,
+		HealthProbeInterval: 80 * time.Millisecond,
+		EvictWindow:         30 * time.Second,
+		EvictBackoffBase:    250 * time.Millisecond,
+		EvictBackoffMax:     1000 * time.Millisecond,
+		TCPProbe:            clientTCPProbe,
+		MuxVersion:          2,
+		Mode:                config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{
+				Name:           "mlv-ip1",
+				RemoteAddr:     greyProxy.addr,
+				Priority:       1,
+				Weight:         1,
+				ConnectionPool: 4,
+				MaxPool:        8,
+			},
+			{
+				Name:           "mlv-ip2",
+				RemoteAddr:     srv.TunnelAddr(),
+				Priority:       2,
+				Weight:         1,
+				ConnectionPool: 1,
+				MaxPool:        8,
+			},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "mlv-ip1 (4 sessions) and mlv-ip2 (1 session) up", func() bool {
+		rep := srv.PathStatus()
+		p1, ok1 := findPath(rep, "mlv-ip1")
+		p2, ok2 := findPath(rep, "mlv-ip2")
+		return ok1 && ok2 && p1.ActiveSessions == 4 && p2.ActiveSessions == 1 && rep.ActivePriorityTier == 1
+	})
+
+	// Trigger WAN TCP_INFO collapse on client side ONLY (while proxy stays open and ZERO user streams are sent!).
+	greyProxy.SetGreyFailed(true)
+	primarySevere.Store(true)
+
+	waitFor(t, 4*time.Second, "client TCP_INFO immediately fails over server to tier 2 and clears zombies", func() bool {
+		rep := srv.PathStatus()
+		p1, ok := findPath(rep, "mlv-ip1")
+		return ok && rep.ActivePriorityTier == 2 && p1.CircuitState != "healthy" && p1.ClientHasHealth && p1.ClientThrottled && p1.ActiveSessions <= 1
+	})
+
+	// Zero-stall user experience: every single request succeeds on the very first attempt via mlv-ip2!
+	forwardAddr := srv.LocalAddrs()[0]
+	for i := 0; i < 6; i++ {
+		if err := tryEchoRoundTrip(forwardAddr, []byte(fmt.Sprintf("zero-stall-%d", i)), 1*time.Second); err != nil {
+			t.Fatalf("user request %d failed despite proactive client TCP_INFO failover: %v", i, err)
+		}
+	}
+
+	// Recover primary WAN TCP_INFO and data plane -> synthetic probe heals mlv-ip1 and client restores full pool (4).
+	primarySevere.Store(false)
+	greyProxy.SetGreyFailed(false)
+
+	waitFor(t, 6*time.Second, "synthetic probe heals primary and client restores full pool of 4 sessions", func() bool {
+		rep := srv.PathStatus()
+		p1, ok := findPath(rep, "mlv-ip1")
+		return ok && rep.ActivePriorityTier == 1 && p1.CircuitState == "healthy" && p1.ActiveSessions == 4
+	})
 }

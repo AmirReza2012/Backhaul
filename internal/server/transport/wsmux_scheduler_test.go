@@ -2,10 +2,15 @@ package transport
 
 import (
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/network"
 	"github.com/xtaci/smux"
 )
@@ -579,4 +584,442 @@ func TestProbeSessionsHealthHealthyCountIgnoresUnsupportedAndPenalized(t *testin
 		t.Fatalf("expected ts0 eviction once ts2 is healthy and unpenalized, got %+v", ev)
 	}
 	_ = ts1
+}
+
+func TestAcquireSessionFailsOverAcrossTiersWhenPrimaryUnhealthyEvenWithoutSpillover(t *testing.T) {
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		scaleCooldown: 1 * time.Millisecond,
+		tcpProbe:      func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+
+	reqP1 := registerTestPath(sc, "mlv-ip1", 1, 1, 2)
+	registerTestPath(sc, "mlv-ip2", 2, 1, 1)
+
+	p1s0, p1r0, p1c0 := newTestSmuxPair(t)
+	defer p1c0()
+	p1s1, p1r1, p1c1 := newTestSmuxPair(t)
+	defer p1c1()
+	p2s0, p2r0, p2c0 := newTestSmuxPair(t)
+	defer p2c0()
+
+	ts1a := sc.addSession("mlv-ip1", "test-client", 1, 1, 1, 2, p1r0, p1s0, 4)
+	ts1b := sc.addSession("mlv-ip1", "test-client", 1, 1, 1, 2, p1r1, p1s1, 4)
+	ts2 := sc.addSession("mlv-ip2", "test-client", 1, 2, 1, 1, p2r0, p2s0, 4)
+
+	// 1. Healthy saturation on tier 1 with spillover=false must HOLD on tier 1 and request scale-up.
+	ts1a.activeStreams.Store(4)
+	ts1b.activeStreams.Store(4)
+	got, scaleTargets, res := sc.acquireSession(false, nil)
+	if res != acquireSaturated || got != nil {
+		t.Fatalf("healthy saturation with spillover=false: got (%v, %v), want (nil, acquireSaturated)", got, res)
+	}
+	if len(scaleTargets) != 1 || scaleTargets[0] != reqP1 {
+		t.Fatalf("expected scale-up on saturated healthy tier 1, got %v", scaleTargets)
+	}
+
+	// 2. Unhealthy saturation (hung penalized streams) with spillover=false MUST fail over to healthy tier 2.
+	ts1a.markSuspect(time.Now().UnixNano())
+	ts1b.cooldownUntilNs.Store(time.Now().Add(time.Minute).UnixNano())
+	got, scaleTargets, res = sc.acquireSession(false, nil)
+	if res != acquireOK || got == nil || got.id != ts2.id {
+		t.Fatalf("unhealthy saturated tier 1 should fail over to tier 2: got (id=%v, res=%v), want ts2=%d", got, res, ts2.id)
+	}
+	if len(scaleTargets) != 0 {
+		t.Fatalf("must not queue scale-up on unhealthy tier 1 when failing over to tier 2, got %d targets", len(scaleTargets))
+	}
+	got.releaseStream()
+
+	// 3. Unhealthy tier 1 with free capacity (0 active streams, all penalized) MUST fail over to tier 2 even when spillover=false.
+	ts1a.activeStreams.Store(0)
+	ts1b.activeStreams.Store(0)
+	got, scaleTargets, res = sc.acquireSession(false, nil)
+	if res != acquireOK || got == nil || got.id != ts2.id {
+		t.Fatalf("unhealthy tier 1 with free capacity should fail over to tier 2: got (id=%v, res=%v), want ts2=%d", got, res, ts2.id)
+	}
+	if len(scaleTargets) != 0 {
+		t.Fatalf("must not spam SG_Chan on unhealthy tier 1 during failover, got %d targets", len(scaleTargets))
+	}
+	got.releaseStream()
+
+	// 4. Snapshot active_priority_tier must reflect tier 2 while tier 1 has 0 healthy sessions.
+	rep := sc.snapshot()
+	if rep.ActivePriorityTier != 2 {
+		t.Fatalf("snapshot ActivePriorityTier = %d, want 2 while tier 1 is unhealthy", rep.ActivePriorityTier)
+	}
+	if rep.Paths[0].Name != "mlv-ip1" || rep.Paths[0].State != "degraded" {
+		t.Fatalf("expected mlv-ip1 state=degraded when 0 healthy sessions, got %+v", rep.Paths[0])
+	}
+
+	// 5. If ALL tiers are unhealthy, scheduler must still fall back (never blackhole).
+	ts2.cooldownUntilNs.Store(time.Now().Add(time.Minute).UnixNano())
+	got, _, res = sc.acquireSession(false, nil)
+	if res != acquireOK || got == nil {
+		t.Fatalf("all-unhealthy fallback must still return a session, got (%v, %v)", got, res)
+	}
+	got.releaseStream()
+}
+
+func TestPathCircuitBreakerTripsOnGreyFailureBlocksFreshSessionsAndRecoversViaProbe(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	clock := func() time.Time { return now }
+
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		scaleCooldown:          1 * time.Millisecond,
+		stallCooldown:          50 * time.Millisecond,
+		maxStallsBeforeEvict:   2,
+		pathEvictionWindow:     30 * time.Second,
+		circuitBaseBackoff:     10 * time.Second,
+		circuitMaxBackoff:      80 * time.Second,
+		circuitStabilityWindow: 60 * time.Second,
+		now:                    clock,
+		tcpProbe:               func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+
+	registerTestPath(sc, "mlv-ip1", 1, 1, 4)
+	registerTestPath(sc, "mlv-ip2", 2, 1, 1)
+
+	p2s, p2r, p2c := newTestSmuxPair(t)
+	defer p2c()
+	ts2 := sc.addSession("mlv-ip2", "test-client", 1, 2, 1, 1, p2r, p2s, 8)
+
+	// Start with 4 sessions on mlv-ip1; evict ONLY 1 via stalls -> must NOT trip circuit while 3 siblings are healthy.
+	var p1Sessions []*trackedSession
+	for i := 0; i < 4; i++ {
+		s, r, c := newTestSmuxPair(t)
+		defer c()
+		p1Sessions = append(p1Sessions, sc.addSession("mlv-ip1", "test-client", 1, 1, 1, 4, r, s, 8))
+	}
+	sc.recordSessionStall(p1Sessions[0], now, now.UnixNano())
+	sc.recordSessionStall(p1Sessions[0], now.Add(time.Second), now.Add(time.Second).UnixNano())
+	if rep := sc.snapshot(); rep.Paths[0].CircuitState != "healthy" || rep.ActivePriorityTier != 1 {
+		t.Fatalf("single session eviction must not trip path circuit: %+v", rep)
+	}
+
+	// Simulate grey-failure eviction storm: 2 more sessions get evicted (3 total within window, >= storm threshold for basePool=4),
+	// even while a brand-new "fresh honeymoon" session is added!
+	for _, idx := range []int{1, 2} {
+		sc.recordSessionStall(p1Sessions[idx], now.Add(2*time.Second), now.Add(2*time.Second).UnixNano())
+		sc.recordSessionStall(p1Sessions[idx], now.Add(3*time.Second), now.Add(3*time.Second).UnixNano())
+	}
+	now = now.Add(3 * time.Second)
+
+	// Add a brand-new unpenalized session on mlv-ip1 (the "freshly dialed healthy session" trap).
+	freshS, freshR, freshC := newTestSmuxPair(t)
+	defer freshC()
+	tsFresh := sc.addSession("mlv-ip1", "test-client", 1, 1, 1, 4, freshR, freshS, 8)
+
+	// Despite tsFresh and p1Sessions[3] being unpenalized, circuit is OPEN so tier 2 MUST serve all traffic.
+	got, scaleTargets, res := sc.acquireSession(false, nil)
+	if res != acquireOK || got == nil || got.id != ts2.id {
+		t.Fatalf("expected circuit-open mlv-ip1 to fail over to mlv-ip2 despite fresh session, got (%v, %v)", got, res)
+	}
+	if len(scaleTargets) != 0 {
+		t.Fatalf("expected no scale-up on circuit-open primary, got %d", len(scaleTargets))
+	}
+	got.releaseStream()
+
+	rep := sc.snapshot()
+	if rep.ActivePriorityTier != 2 {
+		t.Fatalf("ActivePriorityTier = %d, want 2 while mlv-ip1 circuit is open", rep.ActivePriorityTier)
+	}
+	if rep.Paths[0].CircuitState != "open" || rep.Paths[0].State != "degraded" || rep.Paths[0].CircuitTrips != 1 {
+		t.Fatalf("unexpected mlv-ip1 circuit snapshot: %+v", rep.Paths[0])
+	}
+
+	// Same-clientID /channel reconnect (new epoch) must NOT prematurely clear circuit-open state!
+	accepted, _, _, _, _, _ := sc.registerControl("mlv-ip1", "test-client", 2, 1, 1, 4, nil, func() {})
+	if !accepted {
+		t.Fatalf("registerControl epoch 2 rejected")
+	}
+	epoch2S, epoch2R, epoch2C := newTestSmuxPair(t)
+	defer epoch2C()
+	tsEpoch2 := sc.addSession("mlv-ip1", "test-client", 2, 1, 1, 4, epoch2R, epoch2S, 8)
+	_ = tsFresh
+
+	got, _, res = sc.acquireSession(false, nil)
+	if res != acquireOK || got.id != ts2.id {
+		t.Fatalf("control reconnect must not reset open circuit before probe passes; got %v", got)
+	}
+	got.releaseStream()
+
+	// Before baseBackoff (10s) elapses: no probe due.
+	now = now.Add(9 * time.Second)
+	if probes, _ := sc.takeDueProbes(now); len(probes) != 0 {
+		t.Fatalf("expected no probes before backoff elapses, got %+v", probes)
+	}
+
+	// At 10s: exactly one probe due on mlv-ip1; second call while in-flight returns none.
+	now = now.Add(2 * time.Second)
+	probes, _ := sc.takeDueProbes(now)
+	if len(probes) != 1 || probes[0].pathName != "mlv-ip1" || probes[0].session.id != tsEpoch2.id {
+		t.Fatalf("expected 1 probe on mlv-ip1 tsEpoch2, got %+v", probes)
+	}
+	if rep := sc.snapshot(); rep.Paths[0].CircuitState != "probing" || rep.Paths[0].ProbesSucceeded != 0 || rep.Paths[0].ProbesTotal != 0 {
+		t.Fatalf("expected circuit_state=probing with monotonic 0 completed probes while in flight, got %+v", rep.Paths[0])
+	}
+	if dupProbes, _ := sc.takeDueProbes(now); len(dupProbes) != 0 {
+		t.Fatalf("expected no duplicate probe while already in flight, got %+v", dupProbes)
+	}
+
+	// Failed probe (e.g. client reports TCPHealthDegraded trailer!) must evict probed session and DOUBLE backoff (20s).
+	sc.completeProbe(probes[0], true, network.TCPHealthDegraded, now)
+	if !tsEpoch2.closed.Load() {
+		t.Fatalf("expected failed/degraded probe to evict probed session")
+	}
+	if rep := sc.snapshot(); rep.Paths[0].CircuitState != "open" || rep.Paths[0].ProbeFailures != 1 {
+		t.Fatalf("expected circuit back to open after degraded probe, got %+v", rep.Paths[0])
+	}
+
+	// Add a replacement session for next probe; verify 15s is still too early (backoff doubled to 20s).
+	probe2S, probe2R, probe2C := newTestSmuxPair(t)
+	defer probe2C()
+	tsProbe2 := sc.addSession("mlv-ip1", "test-client", 2, 1, 1, 4, probe2R, probe2S, 8)
+	now = now.Add(15 * time.Second)
+	if probes, _ := sc.takeDueProbes(now); len(probes) != 0 {
+		t.Fatalf("expected doubled 20s backoff to suppress probe at 15s, got %+v", probes)
+	}
+
+	// At +21s: probe is due and PASSES with TCPHealthHealthy -> promotes mlv-ip1 back to tier 1!
+	now = now.Add(6 * time.Second)
+	probes, _ = sc.takeDueProbes(now)
+	if len(probes) != 1 || probes[0].session.id != tsProbe2.id {
+		t.Fatalf("expected second probe on tsProbe2, got %+v", probes)
+	}
+	sc.completeProbe(probes[0], true, network.TCPHealthHealthy, now)
+
+	rep = sc.snapshot()
+	if rep.ActivePriorityTier != 1 || rep.Paths[0].CircuitState != "healthy" || rep.Paths[0].State != "up" {
+		t.Fatalf("expected mlv-ip1 promoted back to healthy tier 1 after passing probe, got %+v", rep)
+	}
+	got, _, res = sc.acquireSession(false, nil)
+	if res != acquireOK || got.id != tsProbe2.id {
+		t.Fatalf("expected traffic to fail back to mlv-ip1 after passing probe, got %v", got)
+	}
+	got.releaseStream()
+
+	// Anti-flap stability window: tripping again within 60s of promotion must escalate backoff to 40s (not reset to 10s).
+	now = now.Add(5 * time.Second)
+	sc.recordClientPathHealth("mlv-ip1", nil, utils.PathHealthSignal{
+		ActiveSessions:    1,
+		HealthySessions:   0,
+		DegradedSessions:  1,
+		RecentEvictions:   3,
+		TotalTCPEvictions: 3,
+		HasWANInfo:        true,
+		Throttled:         true,
+	}, now)
+	if rep := sc.snapshot(); rep.Paths[0].CircuitState != "open" || rep.Paths[0].CircuitTrips != 2 {
+		t.Fatalf("expected client WAN health signal to trip circuit open, got %+v", rep.Paths[0])
+	}
+	// Backoff must be 40s (escalated from 20s because within 60s stability window), so at +25s no probe yet!
+	if probes, _ := sc.takeDueProbes(now.Add(25 * time.Second)); len(probes) != 0 {
+		t.Fatalf("expected stability-window anti-flap backoff (40s) to hold at 25s, got %+v", probes)
+	}
+	if probes, _ := sc.takeDueProbes(now.Add(41 * time.Second)); len(probes) != 1 {
+		t.Fatalf("expected probe due at 41s after escalated 40s backoff, got %+v", probes)
+	}
+}
+
+func TestClientSessionEvictMaxPoolCapAndPenalizedSurplusDecay(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		scaleCooldown:      1 * time.Millisecond,
+		pathEvictionWindow: 30 * time.Second,
+		circuitBaseBackoff: 10 * time.Second,
+		now:                func() time.Time { return now },
+		tcpProbe:           func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+
+	registerTestPath(sc, "mlv-ip1", 1, 1, 2)
+	sc.setPathMaxPool("mlv-ip1", 4)
+
+	// 1. Client session eviction removes exact matching sessions by clientSessionID and feeds circuit breaker.
+	s1, r1, c1 := newTestSmuxPair(t)
+	defer c1()
+	s2, r2, c2 := newTestSmuxPair(t)
+	defer c2()
+	s3, r3, c3 := newTestSmuxPair(t)
+	defer c3()
+	ts1 := sc.addSessionWithClientID("mlv-ip1", "test-client", 1, 1, 1, 2, 4, 101, r1, s1, 8)
+	ts2 := sc.addSessionWithClientID("mlv-ip1", "test-client", 1, 1, 1, 2, 4, 102, r2, s2, 8)
+	ts3 := sc.addSessionWithClientID("mlv-ip1", "test-client", 1, 1, 1, 2, 4, 103, r3, s3, 8)
+
+	// Clean close (EvictReasonClosed) removes zombie without tripping circuit.
+	removed, tripped := sc.recordClientSessionEvict("mlv-ip1", nil, []uint64{101}, utils.EvictReasonClosed, now)
+	if removed != 1 || tripped || !ts1.closed.Load() || ts2.closed.Load() {
+		t.Fatalf("EvictReasonClosed: removed=%d tripped=%v ts1=%v ts2=%v", removed, tripped, ts1.closed.Load(), ts2.closed.Load())
+	}
+
+	// Severe TCP evictions remove exact matching sessions and trip circuit when healthySessions hits 0 with >=2 evictions.
+	removed, tripped = sc.recordClientSessionEvict("mlv-ip1", nil, []uint64{102, 103}, utils.EvictReasonTCPSevere, now)
+	if removed != 2 || !tripped || !ts2.closed.Load() || !ts3.closed.Load() {
+		t.Fatalf("EvictReasonTCPSevere: removed=%d tripped=%v ts2=%v ts3=%v", removed, tripped, ts2.closed.Load(), ts3.closed.Load())
+	}
+	if rep := sc.snapshot(); rep.Paths[0].ActiveSessions != 0 || rep.Paths[0].CircuitState != "open" {
+		t.Fatalf("expected 0 sessions and open circuit after client severe evictions, got %+v", rep.Paths[0])
+	}
+
+	// 2. maxPool cap (4): adding a 5th session evicts the worst penalized session first.
+	registerTestPath(sc, "capped", 2, 1, 2)
+	sc.setPathMaxPool("capped", 4)
+	var capSessions []*trackedSession
+	for i := 0; i < 4; i++ {
+		s, r, c := newTestSmuxPair(t)
+		defer c()
+		capSessions = append(capSessions, sc.addSessionWithClientID("capped", "test-client", 1, 2, 1, 2, 4, uint64(200+i), r, s, 8))
+	}
+	capSessions[0].cooldownUntilNs.Store(now.Add(time.Minute).UnixNano())
+	capSessions[1].consecutiveStalls.Store(1)
+	capSessions[1].cooldownUntilNs.Store(now.Add(time.Minute).UnixNano())
+
+	sExtra, rExtra, cExtra := newTestSmuxPair(t)
+	defer cExtra()
+	tsExtra := sc.addSessionWithClientID("capped", "test-client", 1, 2, 1, 2, 4, 204, rExtra, sExtra, 8)
+	if tsExtra == nil || !capSessions[1].closed.Load() {
+		t.Fatalf("expected worst penalized session capSessions[1] to be evicted at maxPool cap")
+	}
+	if rep := sc.snapshot(); rep.Paths[1].ActiveSessions != 4 {
+		t.Fatalf("expected capped path ActiveSessions=4, got %d", rep.Paths[1].ActiveSessions)
+	}
+
+	// 3. decaySurplusSessions drains idle penalized surplus sessions even when lastScaleReq is recent.
+	sc.mu.Lock()
+	sc.paths["capped"].lastScaleReq = now
+	sc.mu.Unlock()
+	capSessions[2].cooldownUntilNs.Store(now.Add(time.Minute).UnixNano())
+	// capSessions[0] and capSessions[2] are both penalized & idle; basePool=2 so both surplus zombies must drain!
+	drained := sc.decaySurplusSessions(15 * time.Second)
+	if drained != 2 || !capSessions[0].closed.Load() || !capSessions[2].closed.Load() {
+		t.Fatalf("expected 2 penalized surplus sessions drained despite recent lastScaleReq, got drained=%d c0=%v c2=%v",
+			drained, capSessions[0].closed.Load(), capSessions[2].closed.Load())
+	}
+	if capSessions[3].closed.Load() || tsExtra.closed.Load() {
+		t.Fatalf("healthy baseline sessions must not be drained")
+	}
+}
+
+func TestStaleProbeSupersededControlFallbackPreferenceAndPostPromotionRace(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		scaleCooldown:          1 * time.Millisecond,
+		pathEvictionWindow:     30 * time.Second,
+		circuitBaseBackoff:     10 * time.Second,
+		circuitMaxBackoff:      80 * time.Second,
+		circuitStabilityWindow: 60 * time.Second,
+		now:                    func() time.Time { return now },
+		tcpProbe:               func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+
+	upgrader := websocket.Upgrader{}
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer wsSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+
+	connA, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial connA: %v", err)
+	}
+	defer connA.Close()
+	connB, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial connB: %v", err)
+	}
+	defer connB.Close()
+
+	sc.registerControl("p1", "client-A", 1, 1, 1, 2, connA, func() {})
+	sc.registerControl("p2", "client-A", 1, 2, 1, 1, connA, func() {})
+
+	s1, r1, c1 := newTestSmuxPair(t)
+	defer c1()
+	s2, r2, c2 := newTestSmuxPair(t)
+	defer c2()
+	ts1 := sc.addSessionWithClientID("p1", "client-A", 1, 1, 1, 2, 4, 1, r1, s1, 8)
+	ts2 := sc.addSessionWithClientID("p2", "client-A", 1, 2, 1, 1, 4, 1, r2, s2, 8)
+
+	// Trip p1 via client WAN health with TotalTCPEvictions=5.
+	sc.recordClientPathHealth("p1", connA, utils.PathHealthSignal{
+		ActiveSessions:    1,
+		HealthySessions:   0,
+		DegradedSessions:  1,
+		RecentEvictions:   5,
+		TotalTCPEvictions: 5,
+		HasWANInfo:        true,
+		Throttled:         true,
+	}, now)
+
+	// 1. Fallback preference: if p2 (circuitHealthy) has a brief suspect stream while p1 is circuitOpen,
+	// acquireSession must prefer non-demoted p2 over circuit-open p1.
+	ts2.markSuspect(now.UnixNano())
+	got, _, res := sc.acquireSession(false, nil)
+	if res != acquireOK || got.id != ts2.id {
+		t.Fatalf("expected non-demoted tier-2 fallback (ts2=%d) over circuit-open tier-1 (ts1=%d), got %v", ts2.id, ts1.id, got)
+	}
+	got.releaseStream()
+	ts2.recordRemoteProgress(now.Add(time.Millisecond).UnixNano())
+
+	// 2. Start probe on p1, then reconnect control channel (epoch 2) mid-probe -> stale probe must be ignored!
+	now = now.Add(11 * time.Second)
+	probes, _ := sc.takeDueProbes(now)
+	if len(probes) != 1 {
+		t.Fatalf("expected 1 probe, got %d", len(probes))
+	}
+	sc.registerControl("p1", "client-A", 2, 1, 1, 2, connB, func() {})
+	sc.completeProbe(probes[0], false, network.TCPHealthSevere, now)
+	if rep := sc.snapshot(); rep.Paths[0].ProbeFailures != 0 || rep.Paths[0].ProbesTotal != 0 {
+		t.Fatalf("stale/aborted probe must not increment ProbeFailures or ProbesTotal: %+v", rep.Paths[0])
+	}
+
+	// 3. Superseded control connA must NOT evict new epoch/client sessions or trip circuit.
+	sNew, rNew, cNew := newTestSmuxPair(t)
+	defer cNew()
+	tsNew := sc.addSessionWithClientID("p1", "client-A", 2, 1, 1, 2, 4, 1, rNew, sNew, 8)
+	if rem, _ := sc.recordClientSessionEvict("p1", connA, []uint64{1}, utils.EvictReasonTCPSevere, now); rem != 0 || tsNew.closed.Load() {
+		t.Fatalf("superseded control connA evicted active session #1")
+	}
+
+	// 4. Promote p1 via fresh probe, then deliver stale pre-promotion SG_PathHealth (TotalTCPEvictions=5):
+	// must NOT re-trip circuit because no NEW evictions occurred since promotion.
+	now = now.Add(11 * time.Second)
+	probes2, _ := sc.takeDueProbes(now)
+	if len(probes2) != 1 {
+		t.Fatalf("expected second probe on p1, got %d", len(probes2))
+	}
+	promoted, _ := sc.completeProbe(probes2[0], true, network.TCPHealthHealthy, now)
+	if !promoted {
+		t.Fatalf("expected second probe to promote p1")
+	}
+	staleTripped := sc.recordClientPathHealth("p1", connB, utils.PathHealthSignal{
+		ActiveSessions:    1,
+		HealthySessions:   1,
+		DegradedSessions:  0,
+		RecentEvictions:   5,
+		TotalTCPEvictions: 5,
+		HasWANInfo:        true,
+		Throttled:         true,
+	}, now.Add(100*time.Millisecond))
+	if staleTripped {
+		t.Fatalf("stale pre-promotion SG_PathHealth with unchanged TotalTCPEvictions must not re-trip circuit")
+	}
+
+	// 5. Client restart (different clientID) mid-probe: stale probe from client-A must not touch client-B.
+	sc.registerControl("p1", "client-B", 1, 1, 1, 2, connA, func() {})
+	sc.completeProbe(probes2[0], false, network.TCPHealthSevere, now.Add(200*time.Millisecond))
+	if rep := sc.snapshot(); rep.Paths[0].CircuitState != "healthy" {
+		t.Fatalf("stale probe from previous clientID corrupted new client circuit: %+v", rep.Paths[0])
+	}
 }

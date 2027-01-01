@@ -18,6 +18,7 @@ import (
 	"github.com/musix/backhaul/config"
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/handlers"
+	"github.com/musix/backhaul/internal/utils/network"
 	"github.com/musix/backhaul/internal/web"
 	"github.com/xtaci/smux"
 
@@ -45,36 +46,44 @@ type WsMuxTransport struct {
 }
 
 type WsMuxConfig struct {
-	BindAddr             string
-	Token                string
-	SnifferLog           string
-	TLSCertFile          string // Default TLS certificate file
-	TLSKeyFile           string // Default TLS key file
-	TLSCerts             []config.TLSCertConfig
-	TunnelStatus         string
-	Ports                []string
-	Nodelay              bool
-	Sniffer              bool
-	KeepAlive            time.Duration
-	Heartbeat            time.Duration
-	HeartbeatTimeout     time.Duration
-	Spillover            bool
-	ScaleCooldown        time.Duration
-	DecayInterval        time.Duration
-	StallThreshold       time.Duration
-	StallCooldown        time.Duration
-	MaxStallsBeforeEvict int
-	HealthProbeInterval  time.Duration
-	ChannelSize          int
-	MuxCon               int
-	MuxVersion           int
-	MaxFrameSize         int
-	MaxReceiveBuffer     int
-	MaxStreamBuffer      int
-	WebPort              int
-	WebAddr              string
-	Mode                 config.TransportType // wsmux or wssmux
-	ProxyProtocol        bool
+	BindAddr               string
+	Token                  string
+	SnifferLog             string
+	TLSCertFile            string // Default TLS certificate file
+	TLSKeyFile             string // Default TLS key file
+	TLSCerts               []config.TLSCertConfig
+	TunnelStatus           string
+	Ports                  []string
+	Nodelay                bool
+	Sniffer                bool
+	KeepAlive              time.Duration
+	Heartbeat              time.Duration
+	HeartbeatTimeout       time.Duration
+	Spillover              bool
+	ScaleCooldown          time.Duration
+	DecayInterval          time.Duration
+	StallThreshold         time.Duration
+	StallCooldown          time.Duration
+	MaxStallsBeforeEvict   int
+	HealthProbeInterval    time.Duration
+	PathEvictionWindow     time.Duration
+	CircuitBaseBackoff     time.Duration
+	CircuitMaxBackoff      time.Duration
+	CircuitStabilityWindow time.Duration
+	ProbeInterval          time.Duration
+	ProbeTimeout           time.Duration
+	ProbePayloadBytes      int
+	TCPProbe               func(net.Conn) network.TCPHealthInfo
+	ChannelSize            int
+	MuxCon                 int
+	MuxVersion             int
+	MaxFrameSize           int
+	MaxReceiveBuffer       int
+	MaxStreamBuffer        int
+	WebPort                int
+	WebAddr                string
+	Mode                   config.TransportType // wsmux or wssmux
+	ProxyProtocol          bool
 }
 
 func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.Logger) *WsMuxTransport {
@@ -125,6 +134,15 @@ func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	if cfg.HealthProbeInterval <= 0 {
 		cfg.HealthProbeInterval = 2 * time.Second
 	}
+	if cfg.ProbeInterval <= 0 {
+		cfg.ProbeInterval = 2 * time.Second
+	}
+	if cfg.ProbeTimeout <= 0 {
+		cfg.ProbeTimeout = 5 * time.Second
+	}
+	if cfg.ProbePayloadBytes <= 0 {
+		cfg.ProbePayloadBytes = 64 * 1024
+	}
 
 	listenAddr := strings.TrimSpace(cfg.WebAddr)
 	if listenAddr == "" && cfg.WebPort > 0 {
@@ -152,10 +170,15 @@ func NewWSMuxServer(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	}
 
 	server.scheduler = newPathSchedulerWithOptions(schedulerOptions{
-		scaleCooldown:        cfg.ScaleCooldown,
-		stallCooldown:        cfg.StallCooldown,
-		maxStallsBeforeEvict: cfg.MaxStallsBeforeEvict,
-		onChange:             server.updateTunnelStatus,
+		scaleCooldown:          cfg.ScaleCooldown,
+		stallCooldown:          cfg.StallCooldown,
+		maxStallsBeforeEvict:   cfg.MaxStallsBeforeEvict,
+		pathEvictionWindow:     cfg.PathEvictionWindow,
+		circuitBaseBackoff:     cfg.CircuitBaseBackoff,
+		circuitMaxBackoff:      cfg.CircuitMaxBackoff,
+		circuitStabilityWindow: cfg.CircuitStabilityWindow,
+		tcpProbe:               cfg.TCPProbe,
+		onChange:               server.updateTunnelStatus,
 	})
 	server.usageMonitor.SetPathStatusProvider(server.PathStatus)
 	return server
@@ -251,6 +274,7 @@ func (s *WsMuxTransport) StartWithError() error {
 
 	go s.runDecayLoop()
 	go s.runHealthProbeLoop()
+	go s.runSyntheticProbeLoop()
 	go s.serveTunnelListener(ln, tlsCfg)
 	s.readyOnce.Do(func() { close(s.readyCh) })
 	return nil
@@ -294,6 +318,77 @@ func (s *WsMuxTransport) runHealthProbeLoop() {
 					ev.pathName, ev.sessionID, ev.info.RTO, ev.info.RTT, ev.info.SndCwnd, ev.info.Unacked, ev.info.Retrans, ev.info.TotalRetrans, ev.info.Lost, ev.info.Backoff, ev.info.Retransmits)
 			}
 		}
+	}
+}
+
+func (s *WsMuxTransport) runSyntheticProbeLoop() {
+	ticker := time.NewTicker(s.config.ProbeInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			tasks, scaleTargets := s.scheduler.takeDueProbes(time.Time{})
+			triggerScaleChannels(scaleTargets)
+			for _, task := range tasks {
+				go s.executeSyntheticProbe(task)
+			}
+		}
+	}
+}
+
+func (s *WsMuxTransport) executeSyntheticProbe(task probeTask) {
+	if s.ctx.Err() != nil {
+		return
+	}
+
+	stream, err := task.session.session.OpenStream()
+	if err != nil {
+		_, nextBackoff := s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
+		if s.ctx.Err() == nil {
+			s.logger.Warnf("path %q: synthetic probe OpenStream on session #%d failed: %v (next probe in %s)",
+				task.pathName, task.session.id, err, nextBackoff)
+		}
+		return
+	}
+	defer stream.Close()
+
+	stopCancel := context.AfterFunc(s.ctx, func() {
+		_ = stream.SetDeadline(time.Now())
+		_ = stream.Close()
+	})
+	defer stopCancel()
+
+	_ = stream.SetWriteDeadline(time.Now().Add(s.config.ProbeTimeout))
+	if err := utils.SendBinaryString(stream, utils.ProbeStreamTarget); err != nil {
+		_, nextBackoff := s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
+		if s.ctx.Err() == nil {
+			s.logger.Warnf("path %q: synthetic probe target write on session #%d failed: %v (next probe in %s)",
+				task.pathName, task.session.id, err, nextBackoff)
+		}
+		return
+	}
+
+	tcpLevelByte, err := utils.RunSyntheticProbe(stream, s.config.ProbePayloadBytes, s.config.ProbeTimeout)
+	if err != nil {
+		_, nextBackoff := s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
+		if s.ctx.Err() == nil {
+			s.logger.Warnf("path %q: synthetic probe (%d bytes) on session #%d failed: %v (next probe in %s)",
+				task.pathName, s.config.ProbePayloadBytes, task.session.id, err, nextBackoff)
+		}
+		return
+	}
+
+	tcpLevel := network.TCPHealthLevel(tcpLevelByte)
+	promoted, nextBackoff := s.scheduler.completeProbe(task, true, tcpLevel, time.Time{})
+	if promoted {
+		s.logger.Infof("path %q: synthetic probe (%d bytes) on session #%d passed with healthy TCP state; promoted back to healthy",
+			task.pathName, s.config.ProbePayloadBytes, task.session.id)
+	} else if s.ctx.Err() == nil {
+		s.logger.Warnf("path %q: synthetic probe (%d bytes) on session #%d reported degraded client TCP health (level=%d); staying demoted (next probe in %s)",
+			task.pathName, s.config.ProbePayloadBytes, task.session.id, tcpLevel, nextBackoff)
 	}
 }
 
@@ -346,6 +441,8 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 			priority := utils.ParsePositiveIntHeader(r.Header, utils.HeaderPathPriority, 1)
 			weight := utils.ParsePositiveIntHeader(r.Header, utils.HeaderPathWeight, 1)
 			basePool := utils.ParsePositiveIntHeader(r.Header, utils.HeaderPathBasePool, 1)
+			maxPool := utils.ParsePositiveIntHeader(r.Header, utils.HeaderPathMaxPool, 0)
+			clientSessionID := utils.ParseUint64Header(r.Header, utils.HeaderSessionID, 0)
 
 			switch {
 			case r.URL.Path == "/channel":
@@ -356,7 +453,7 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 					s.logger.Errorf("path %q: failed to upgrade control connection from %s: %v", pathName, r.RemoteAddr, err)
 					return
 				}
-				s.handleControlConnection(pathName, clientID, epoch, priority, weight, basePool, conn)
+				s.handleControlConnection(pathName, clientID, epoch, priority, weight, basePool, maxPool, conn)
 
 			case strings.HasPrefix(r.URL.Path, "/tunnel"):
 				conn, err := upgrader.Upgrade(w, r, nil)
@@ -376,7 +473,7 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 					utils.ForceClose(rawConn, conn)
 					return
 				}
-				ts := s.scheduler.addSession(pathName, clientID, epoch, priority, weight, basePool, rawConn, session, s.config.MuxCon)
+				ts := s.scheduler.addSessionWithClientID(pathName, clientID, epoch, priority, weight, basePool, maxPool, clientSessionID, rawConn, session, s.config.MuxCon)
 				if ts == nil {
 					s.logger.Debugf("path %q: discarded stale/closed tunnel session from %s (client_id=%s epoch=%d)", pathName, conn.RemoteAddr().String(), clientID, epoch)
 					return
@@ -453,7 +550,7 @@ func (s *WsMuxTransport) drainLocalChannel() {
 	}
 }
 
-func (s *WsMuxTransport) handleControlConnection(pathName, clientID string, epoch uint64, priority, weight, basePool int, conn *websocket.Conn) {
+func (s *WsMuxTransport) handleControlConnection(pathName, clientID string, epoch uint64, priority, weight, basePool, maxPool int, conn *websocket.Conn) {
 	pathCtx, pathCancel := context.WithCancel(s.ctx)
 	accepted, state, reqCh, oldConn, oldCancel, staleSessions := s.scheduler.registerControl(
 		pathName, clientID, epoch, priority, weight, basePool, conn, pathCancel,
@@ -462,6 +559,9 @@ func (s *WsMuxTransport) handleControlConnection(pathName, clientID string, epoc
 		pathCancel()
 		utils.ForceClose(conn.NetConn(), conn)
 		return
+	}
+	if maxPool > 0 {
+		s.scheduler.setPathMaxPool(pathName, maxPool)
 	}
 
 	if oldCancel != nil {
@@ -530,6 +630,26 @@ func (s *WsMuxTransport) runPathControlLoop(
 					s.scheduler.recordHeartbeat(state, sentNs)
 				}
 				s.logger.Tracef("path %q: heartbeat echo received", state.name)
+
+			case utils.SG_PathHealth:
+				if sig, ok := utils.DecodePathHealth(msg); ok {
+					if s.scheduler.recordClientPathHealth(state.name, conn, sig, time.Time{}) {
+						s.logger.Warnf("path %q: circuit opened from client WAN TCP health (healthy=%d degraded=%d recent_evict=%d throttled=%v)",
+							state.name, sig.HealthySessions, sig.DegradedSessions, sig.RecentEvictions, sig.Throttled)
+					}
+				}
+
+			case utils.SG_SessionEvict:
+				if reason, ids, ok := utils.DecodeSessionEvict(msg); ok {
+					removed, tripped := s.scheduler.recordClientSessionEvict(state.name, conn, ids, reason, time.Time{})
+					if tripped {
+						s.logger.Warnf("path %q: circuit opened after client evicted %d session(s) (reason=%d, server_removed=%d)",
+							state.name, len(ids), reason, removed)
+					} else if removed > 0 {
+						s.logger.Debugf("path %q: removed %d server session(s) matching client eviction notice (reason=%d)",
+							state.name, removed, reason)
+					}
+				}
 
 			case utils.SG_Closed:
 				s.logger.Warnf("path %q: control channel closed by client", state.name)
