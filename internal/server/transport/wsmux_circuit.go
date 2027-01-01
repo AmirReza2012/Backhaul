@@ -215,17 +215,21 @@ func (c *pathCircuit) recordProbeResult(now time.Time, gen uint64, passed bool, 
 	return true, false, c.backoff
 }
 
-// reset clears demotion and backoff state (used only when a brand-new client
-// process connects, not on same-client control-channel reconnects) and
-// invalidates any in-flight probe from the previous client.
-func (c *pathCircuit) reset() {
+// onClientChanged handles a new client process connecting on this path:
+// invalidates any in-flight probe and clears process-specific eviction counters,
+// while PRESERVING an existing demotion so a client restart while the WAN path
+// is still grey-failed cannot bypass synthetic recovery verification.
+func (c *pathCircuit) onClientChanged(now time.Time) {
 	c.probeGen++
-	c.state = circuitHealthy
 	c.evictionTimes = nil
-	c.backoff = 0
-	c.nextProbeAt = time.Time{}
-	c.lastPromotedAt = time.Time{}
 	c.promotedClientEvictions = 0
+	if c.state != circuitHealthy {
+		c.state = circuitOpen
+		if c.backoff <= 0 || c.backoff > c.cfg.baseBackoff {
+			c.backoff = c.cfg.baseBackoff
+		}
+		c.nextProbeAt = now.Add(c.backoff)
+	}
 }
 
 func (c *pathCircuit) snapshot(now time.Time) pathCircuitSnapshot {

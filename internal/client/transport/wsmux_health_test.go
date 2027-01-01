@@ -473,4 +473,87 @@ func TestClientHealthReportRetryOnFullChannelAndProbeRetransDelta(t *testing.T) 
 	if network.TCPHealthLevel(levelByte) != network.TCPHealthDegraded {
 		t.Fatalf("expected high TotalRetrans delta (+6) during probe to report TCPHealthDegraded, got %d", levelByte)
 	}
+
+	// 3. Missing post-transfer WAN TCP_INFO after valid pre-transfer WAN sample must report ProbeStatusUnavailable.
+	mu.Lock()
+	probeCalls = 0
+	mu.Unlock()
+	client.tcpProbe = func(net.Conn) network.TCPHealthInfo {
+		mu.Lock()
+		defer mu.Unlock()
+		probeCalls++
+		if probeCalls == 1 {
+			return network.TCPHealthInfo{Supported: true, Established: true, Loopback: false, SndCwnd: 10}
+		}
+		return network.TCPHealthInfo{Supported: false}
+	}
+	go func() {
+		st2, err := cliSmux.AcceptStream()
+		if err != nil {
+			return
+		}
+		w.handleProbeStream(entry, st2)
+	}()
+	st2, err := srvSmux.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream 2: %v", err)
+	}
+	defer st2.Close()
+	levelByte2, err := utils.RunSyntheticProbe(st2, 4*1024, 3*time.Second)
+	if err != nil {
+		t.Fatalf("RunSyntheticProbe 2: %v", err)
+	}
+	if levelByte2 != utils.ProbeStatusUnavailable {
+		t.Fatalf("expected ProbeStatusUnavailable (0xff) when post-transfer WAN TCP_INFO fails, got 0x%x", levelByte2)
+	}
+
+	// 4. Pending eviction queue retains unsent batches (>256 IDs) when control is disconnected and flushes in chunks.
+	w.setControlWriteChan(nil)
+	ids := make([]uint64, 300)
+	for i := range ids {
+		ids[i] = uint64(i + 1)
+	}
+	w.enqueueSessionEvicts(1, utils.EvictReasonTCPSevere, ids)
+	outCh := make(chan []byte, 8)
+	w.setControlWriteChan(outCh)
+	w.flushPendingEvicts()
+
+	seen := make(map[uint64]bool, 300)
+	batches := 0
+	for len(outCh) > 0 {
+		frame := <-outCh
+		reason, gotIDs, ok := utils.DecodeSessionEvict(frame)
+		if !ok || reason != utils.EvictReasonTCPSevere {
+			t.Fatalf("unexpected flushed evict frame: reason=%d ok=%v", reason, ok)
+		}
+		batches++
+		for _, id := range gotIDs {
+			seen[id] = true
+		}
+	}
+	if batches != 2 || len(seen) != 300 {
+		t.Fatalf("expected 300 queued evictions flushed in 2 chunks (256+44), got batches=%d uniqueIDs=%d", batches, len(seen))
+	}
+
+	// 5. totalStreams alone (pre-dial) must NOT un-throttle; only progressedStreams (or server SG_PathState) does.
+	w.evictThrottle.recordEvictions(now, 2, 0, 4, 0)
+	w.totalStreams.Add(10)
+	_, rec := w.evictThrottle.maybeRecoverWithTraffic(now.Add(60*time.Second), 1, w.progressedStreams.Load())
+	if rec || !w.evictThrottle.isThrottled() {
+		t.Fatalf("pre-dial totalStreams without payload progress must not clear eviction throttle")
+	}
+	w.progressedStreams.Add(1)
+	_, rec = w.evictThrottle.maybeRecoverWithTraffic(now.Add(60*time.Second), 1, w.progressedStreams.Load())
+	if !rec || w.evictThrottle.isThrottled() {
+		t.Fatalf("expected real payload progress past window to clear local eviction throttle")
+	}
+	// If server explicitly marked path demoted, local traffic recovery does NOT override serverDemoted.
+	w.evictThrottle.markServerDemoted()
+	if !w.evictThrottle.isThrottled() || w.effectiveBasePool() != 1 {
+		t.Fatalf("expected markServerDemoted to throttle effective pool to 1")
+	}
+	w.onProbeHealthy()
+	if w.evictThrottle.isThrottled() || w.effectiveBasePool() != 4 {
+		t.Fatalf("expected server healthy confirmation (onProbeHealthy) to clear serverDemoted and restore pool=4")
+	}
 }

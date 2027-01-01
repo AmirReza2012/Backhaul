@@ -37,16 +37,24 @@ const (
 	// so the client samples TCP_INFO after the full transfer crossed the WAN.
 	ProbeAckByte byte = 0x06
 
+	// ProbeStatusUnavailable is returned as the 1-byte synthetic probe status
+	// when pre-transfer WAN TCP_INFO was available but post-transfer sampling failed.
+	ProbeStatusUnavailable byte = 0xff
+
 	// MaxProbePayloadBytes bounds synthetic probe payload size to prevent
 	// excessive allocations from corrupt frames.
 	MaxProbePayloadBytes = 256 * 1024
 
-	// EvictReason identifies why the client evicted or closed tunnel sessions.
-	// Carried in SG_SessionEvict frames.
+	// MaxSessionEvictBatch is the maximum number of session IDs encoded per SG_SessionEvict frame.
+	MaxSessionEvictBatch = 256
+
+	// Path state codes carried in SG_PathState frames (server -> client).
+	PathStateHealthy byte = 0
+	PathStateDemoted byte = 1
+
 	pathHealthFlagWANInfo   byte = 1 << 0
 	pathHealthFlagThrottled byte = 1 << 1
 	pathHealthFrameLen           = 18
-	maxSessionEvictBatch         = 256
 )
 
 // EvictReason classifies a client-initiated session teardown sent via SG_SessionEvict.
@@ -108,13 +116,37 @@ func DecodePathHealth(msg []byte) (PathHealthSignal, bool) {
 	}, true
 }
 
+// EncodePathState encodes an authoritative server->client SG_PathState frame.
+func EncodePathState(demoted bool) []byte {
+	state := PathStateHealthy
+	if demoted {
+		state = PathStateDemoted
+	}
+	return []byte{SG_PathState, state}
+}
+
+// DecodePathState parses an SG_PathState frame.
+func DecodePathState(msg []byte) (demoted bool, ok bool) {
+	if len(msg) != 2 || msg[0] != SG_PathState {
+		return false, false
+	}
+	switch msg[1] {
+	case PathStateHealthy:
+		return false, true
+	case PathStateDemoted:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
 // EncodeSessionEvict encodes a batch of client session IDs evicted or closed
 // by the client so the server can immediately tear down matching sessions even
 // when WAN FIN packets are lost behind a local proxy.
 func EncodeSessionEvict(reason EvictReason, sessionIDs []uint64) []byte {
 	n := len(sessionIDs)
-	if n > maxSessionEvictBatch {
-		n = maxSessionEvictBatch
+	if n > MaxSessionEvictBatch {
+		n = MaxSessionEvictBatch
 	}
 	buf := make([]byte, 4+8*n)
 	buf[0] = SG_SessionEvict
@@ -133,7 +165,7 @@ func DecodeSessionEvict(msg []byte) (reason EvictReason, sessionIDs []uint64, ok
 	}
 	reason = EvictReason(msg[1])
 	count := int(binary.BigEndian.Uint16(msg[2:4]))
-	if count == 0 || count > maxSessionEvictBatch || len(msg) != 4+8*count {
+	if count == 0 || count > MaxSessionEvictBatch || len(msg) != 4+8*count {
 		return 0, nil, false
 	}
 	ids := make([]uint64, count)

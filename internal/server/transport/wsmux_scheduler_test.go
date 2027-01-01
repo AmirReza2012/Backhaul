@@ -1,6 +1,8 @@
 package transport
 
 import (
+	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/musix/backhaul/internal/utils"
 	"github.com/musix/backhaul/internal/utils/network"
+	"github.com/sirupsen/logrus"
 	"github.com/xtaci/smux"
 )
 
@@ -44,7 +47,7 @@ func newTestSmuxPair(t *testing.T) (*smux.Session, net.Conn, func()) {
 }
 
 func registerTestPath(sc *pathScheduler, name string, priority, weight, basePool int) chan struct{} {
-	accepted, _, reqCh, _, _, _ := sc.registerControl(
+	accepted, _, reqCh, _, _, _, _ := sc.registerControl(
 		name, "test-client", 1, priority, weight, basePool, nil, func() {},
 	)
 	if !accepted {
@@ -729,7 +732,7 @@ func TestPathCircuitBreakerTripsOnGreyFailureBlocksFreshSessionsAndRecoversViaPr
 	}
 
 	// Same-clientID /channel reconnect (new epoch) must NOT prematurely clear circuit-open state!
-	accepted, _, _, _, _, _ := sc.registerControl("mlv-ip1", "test-client", 2, 1, 1, 4, nil, func() {})
+	accepted, _, _, _, _, _, _ := sc.registerControl("mlv-ip1", "test-client", 2, 1, 1, 4, nil, func() {})
 	if !accepted {
 		t.Fatalf("registerControl epoch 2 rejected")
 	}
@@ -963,11 +966,14 @@ func TestStaleProbeSupersededControlFallbackPreferenceAndPostPromotionRace(t *te
 	}, now)
 
 	// 1. Fallback preference: if p2 (circuitHealthy) has a brief suspect stream while p1 is circuitOpen,
-	// acquireSession must prefer non-demoted p2 over circuit-open p1.
+	// acquireSession must prefer non-demoted p2 over circuit-open p1, AND snapshot ActivePriorityTier must match (tier 2).
 	ts2.markSuspect(now.UnixNano())
 	got, _, res := sc.acquireSession(false, nil)
 	if res != acquireOK || got.id != ts2.id {
 		t.Fatalf("expected non-demoted tier-2 fallback (ts2=%d) over circuit-open tier-1 (ts1=%d), got %v", ts2.id, ts1.id, got)
+	}
+	if rep := sc.snapshot(); rep.ActivePriorityTier != 2 {
+		t.Fatalf("expected snapshot ActivePriorityTier=2 matching non-demoted fallback, got %d", rep.ActivePriorityTier)
 	}
 	got.releaseStream()
 	ts2.recordRemoteProgress(now.Add(time.Millisecond).UnixNano())
@@ -1016,10 +1022,220 @@ func TestStaleProbeSupersededControlFallbackPreferenceAndPostPromotionRace(t *te
 		t.Fatalf("stale pre-promotion SG_PathHealth with unchanged TotalTCPEvictions must not re-trip circuit")
 	}
 
-	// 5. Client restart (different clientID) mid-probe: stale probe from client-A must not touch client-B.
-	sc.registerControl("p1", "client-B", 1, 1, 1, 2, connA, func() {})
-	sc.completeProbe(probes2[0], false, network.TCPHealthSevere, now.Add(200*time.Millisecond))
+	// 5. Client restart (client-B) while p1 is mid-probe: demotion MUST persist (no synthetic-probe bypass!),
+	// out-of-order /tunnel before /channel must NOT leave circuit stuck in "probing", and stale client-A probe is ignored.
+	now = now.Add(time.Second)
+	sc.recordClientPathHealth("p1", connB, utils.PathHealthSignal{
+		ActiveSessions:    1,
+		HealthySessions:   0,
+		DegradedSessions:  1,
+		RecentEvictions:   6,
+		TotalTCPEvictions: 11,
+		HasWANInfo:        true,
+		Throttled:         true,
+	}, now)
+	now = now.Add(21 * time.Second) // escalated backoff (20s) inside 60s stability window
+	probes3, _ := sc.takeDueProbes(now)
+	if len(probes3) != 1 {
+		t.Fatalf("expected probe3 on p1, got %d", len(probes3))
+	}
+	// Disconnect client-A control while probe3 is in flight, then client-B registers /tunnel BEFORE /channel!
+	sc.unregisterControl(sc.paths["p1"], connB, false)
+	sB, rB, cB := newTestSmuxPair(t)
+	defer cB()
+	tsB := sc.addSessionWithClientID("p1", "client-B", 1, 1, 1, 2, 4, 1, rB, sB, 8)
+	if tsB == nil || !tsNew.closed.Load() {
+		t.Fatalf("expected out-of-order client-B tunnel to accept tsB and evict stale client-A tsNew")
+	}
+	_, _, _, pathStateChB, _, _, _ := sc.registerControl("p1", "client-B", 1, 1, 1, 2, connA, func() {})
+	// Stale probe3 from client-A completes late -> must be ignored.
+	sc.completeProbe(probes3[0], false, network.TCPHealthSevere, now.Add(time.Second))
+
+	// Circuit MUST remain "open" (never stuck in "probing", never reset to "healthy" on restart),
+	// and client-B must immediately receive SG_PathState(demoted=true).
+	if rep := sc.snapshot(); rep.Paths[0].CircuitState != "open" || rep.ActivePriorityTier != 2 {
+		t.Fatalf("client restart during demotion must keep circuit=open on tier 2: %+v", rep)
+	}
+	select {
+	case demoted := <-pathStateChB:
+		if !demoted {
+			t.Fatalf("expected demoted=true on pathStateChB for restarted client on demoted path")
+		}
+	default:
+		t.Fatalf("expected immediate demoted path state notification for restarted client")
+	}
+	// After baseBackoff (10s), client-B gets a fresh probe and can promote p1!
+	now = now.Add(11 * time.Second)
+	probes4, _ := sc.takeDueProbes(now)
+	if len(probes4) != 1 || probes4[0].session.id != tsB.id {
+		t.Fatalf("expected fresh probe on client-B tsB after restart, got %+v", probes4)
+	}
+	if okProm, _ := sc.completeProbe(probes4[0], true, network.TCPHealthHealthy, now); !okProm {
+		t.Fatalf("expected probe4 on client-B to promote p1")
+	}
+}
+
+func TestProbeReservesIdleSessionMaxPoolSparesActiveHealthyAndLastResortScaleUp(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	sc := newPathSchedulerWithOptions(schedulerOptions{
+		scaleCooldown:      1 * time.Millisecond,
+		pathEvictionWindow: 30 * time.Second,
+		circuitBaseBackoff: 5 * time.Second,
+		now:                func() time.Time { return now },
+		tcpProbe:           func(net.Conn) network.TCPHealthInfo { return network.TCPHealthInfo{} },
+	})
+	defer sc.closeAll()
+
+	reqP1 := registerTestPath(sc, "solo", 1, 1, 2)
+	sc.setPathMaxPool("solo", 3)
+
+	s0, r0, c0 := newTestSmuxPair(t)
+	defer c0()
+	s1, r1, c1 := newTestSmuxPair(t)
+	defer c1()
+	ts0 := sc.addSessionWithClientID("solo", "test-client", 1, 1, 1, 2, 3, 1, r0, s0, 2)
+	ts1 := sc.addSessionWithClientID("solo", "test-client", 1, 1, 1, 2, 3, 2, r1, s1, 2)
+
+	// 1. Duplicate client eviction IDs are idempotent (cannot double-trip circuit on retries).
+	sc.recordClientSessionEvict("solo", nil, []uint64{999}, utils.EvictReasonTCPSevere, now)
+	sc.recordClientSessionEvict("solo", nil, []uint64{999}, utils.EvictReasonTCPSevere, now)
+	sc.recordClientSessionEvict("solo", nil, []uint64{999}, utils.EvictReasonTCPSevere, now)
 	if rep := sc.snapshot(); rep.Paths[0].CircuitState != "healthy" {
-		t.Fatalf("stale probe from previous clientID corrupted new client circuit: %+v", rep.Paths[0])
+		t.Fatalf("duplicate retried eviction ID 999 must not trip circuit: %+v", rep.Paths[0])
+	}
+
+	// 2. At maxPool (3), if ALL sessions are healthy and active, excess incoming session is rejected instead of killing live traffic.
+	s2, r2, c2 := newTestSmuxPair(t)
+	defer c2()
+	ts2 := sc.addSessionWithClientID("solo", "test-client", 1, 1, 1, 2, 3, 3, r2, s2, 2)
+	ts0.activeStreams.Store(1)
+	ts1.activeStreams.Store(1)
+	ts2.activeStreams.Store(1)
+
+	sOver, rOver, cOver := newTestSmuxPair(t)
+	defer cOver()
+	if got := sc.addSessionWithClientID("solo", "test-client", 1, 1, 1, 2, 3, 4, rOver, sOver, 2); got != nil {
+		t.Fatalf("expected excess session at maxPool to be rejected when all existing sessions are healthy+active")
+	}
+	if ts0.closed.Load() || ts1.closed.Load() || ts2.closed.Load() {
+		t.Fatalf("healthy active sessions must not be evicted at maxPool cap")
+	}
+
+	// 3. Saturated, entirely unhealthy single path requests last-resort scale-up when below maxPool.
+	ts2.closed.Store(true)
+	sc.removeSession(ts2)
+	ts0.activeStreams.Store(2)
+	ts1.activeStreams.Store(2)
+	ts0.cooldownUntilNs.Store(now.Add(time.Minute).UnixNano())
+	ts1.cooldownUntilNs.Store(now.Add(time.Minute).UnixNano())
+	got, scaleTargets, res := sc.acquireSession(false, nil)
+	if res != acquireSaturated || got != nil || len(scaleTargets) != 1 || scaleTargets[0] != reqP1 {
+		t.Fatalf("expected last-resort scale-up on saturated unhealthy single path, got (%v, targets=%d, res=%v)", got, len(scaleTargets), res)
+	}
+
+	// 4. Synthetic probe never picks a session carrying active user streams; reserves idle session exclusively.
+	sc.recordClientPathHealth("solo", nil, utils.PathHealthSignal{
+		ActiveSessions: 2, HealthySessions: 0, DegradedSessions: 2, RecentEvictions: 3, TotalTCPEvictions: 3, HasWANInfo: true,
+	}, now)
+	now = now.Add(6 * time.Second)
+	// Both ts0 and ts1 have activeStreams==2 -> takeDueProbes must defer and request an idle probe socket instead.
+	probes, probeScales := sc.takeDueProbes(now)
+	if len(probes) != 0 || len(probeScales) != 1 {
+		t.Fatalf("expected takeDueProbes to defer when all sessions are active and request scale-up, got probes=%d scales=%d", len(probes), len(probeScales))
+	}
+	// Make ts1 idle -> takeDueProbes reserves ts1; acquireSession & decay skip it; failed probe closes ts1 but spares active ts0!
+	ts1.activeStreams.Store(0)
+	ts0.activeStreams.Store(1)
+	probes, _ = sc.takeDueProbes(now)
+	if len(probes) != 1 || probes[0].session.id != ts1.id || !ts1.probing.Load() {
+		t.Fatalf("expected idle ts1 reserved for probing, got %+v", probes)
+	}
+	// acquireSession must NOT hand out probing session ts1!
+	acq, _, acqRes := sc.acquireSession(false, nil)
+	if acqRes != acquireOK || acq.id != ts0.id {
+		t.Fatalf("acquireSession must skip probing session ts1 and use ts0, got %v (%v)", acq, acqRes)
+	}
+	acq.releaseStream()
+	// Failed probe closes idle ts1 but NEVER touches active ts0!
+	sc.completeProbe(probes[0], false, network.TCPHealthSevere, now)
+	if !ts1.closed.Load() || ts0.closed.Load() {
+		t.Fatalf("expected failed probe to close idle ts1 while sparing active ts0 (ts1=%v ts0=%v)", ts1.closed.Load(), ts0.closed.Load())
+	}
+}
+
+type blockedWriteConn struct {
+	net.Conn
+	blockCh chan struct{}
+	once    sync.Once
+}
+
+func (b *blockedWriteConn) Write(p []byte) (int, error) {
+	<-b.blockCh
+	return 0, net.ErrClosed
+}
+
+func (b *blockedWriteConn) Close() error {
+	b.once.Do(func() { close(b.blockCh) })
+	return b.Conn.Close()
+}
+
+func (b *blockedWriteConn) SetDeadline(t time.Time) error {
+	if !t.IsZero() && !t.After(time.Now()) {
+		b.once.Do(func() { close(b.blockCh) })
+	}
+	return b.Conn.SetDeadline(t)
+}
+
+func TestExecuteSyntheticProbeEndToEndTimeoutWithBlockedSmuxWriter(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := NewWSMuxServer(ctx, &WsMuxConfig{
+		BindAddr:           "127.0.0.1:0",
+		Token:              "probe-timeout-token",
+		CircuitBaseBackoff: 50 * time.Millisecond,
+		ProbeTimeout:       150 * time.Millisecond,
+		ProbePayloadBytes:  16 * 1024,
+	}, func() *logrus.Logger {
+		l := logrus.New()
+		l.SetOutput(io.Discard)
+		return l
+	}())
+	defer srv.scheduler.closeAll()
+
+	registerTestPath(srv.scheduler, "wedged", 1, 1, 1)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	bw := &blockedWriteConn{Conn: c1, blockCh: make(chan struct{})}
+	smuxCfg := smux.DefaultConfig()
+	smuxCfg.KeepAliveDisabled = true
+	cliSess, err := smux.Client(bw, smuxCfg)
+	if err != nil {
+		t.Fatalf("smux.Client: %v", err)
+	}
+	defer cliSess.Close()
+
+	ts := srv.scheduler.addSession("wedged", "test-client", 1, 1, 1, 1, bw, cliSess, 8)
+	srv.scheduler.recordClientPathHealth("wedged", nil, utils.PathHealthSignal{
+		ActiveSessions: 1, HealthySessions: 0, DegradedSessions: 1, RecentEvictions: 3, TotalTCPEvictions: 3, HasWANInfo: true,
+	}, time.Now())
+
+	probes, _ := srv.scheduler.takeDueProbes(time.Now().Add(time.Second))
+	if len(probes) != 1 || probes[0].session.id != ts.id {
+		t.Fatalf("expected 1 due probe on wedged session, got %+v", probes)
+	}
+
+	// Despite blocked underlying writer (where smux v1.5.27 OpenStream/Close normally
+	// hang for 30s!), executeSyntheticProbe MUST finish promptly within ProbeTimeout.
+	start := time.Now()
+	srv.executeSyntheticProbe(probes[0])
+	elapsed := time.Since(start)
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("executeSyntheticProbe hung past ProbeTimeout (150ms): elapsed=%s", elapsed)
+	}
+	if rep := srv.scheduler.snapshot(); rep.Paths[0].CircuitState != "open" || rep.Paths[0].ProbeFailures != 1 {
+		t.Fatalf("expected circuit back to open with 1 probe failure after blocked-writer timeout: %+v", rep.Paths[0])
 	}
 }

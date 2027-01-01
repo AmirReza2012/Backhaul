@@ -75,6 +75,23 @@ func TestSessionEvictCodec(t *testing.T) {
 	}
 }
 
+func TestPathStateCodec(t *testing.T) {
+	demoted, ok := DecodePathState(EncodePathState(true))
+	if !ok || !demoted {
+		t.Fatalf("expected demoted=true, ok=true; got demoted=%v ok=%v", demoted, ok)
+	}
+	demoted, ok = DecodePathState(EncodePathState(false))
+	if !ok || demoted {
+		t.Fatalf("expected demoted=false, ok=true; got demoted=%v ok=%v", demoted, ok)
+	}
+	if _, ok := DecodePathState([]byte{SG_PathState, 99}); ok {
+		t.Fatalf("expected invalid path state value to fail decoding")
+	}
+	if _, ok := DecodePathState([]byte{SG_PathState}); ok {
+		t.Fatalf("expected truncated path state frame to fail decoding")
+	}
+}
+
 func TestSyntheticProbeRoundTripAndTCPHealthTrailer(t *testing.T) {
 	const probeSize = 64 * 1024
 

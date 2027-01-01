@@ -341,8 +341,25 @@ func (s *WsMuxTransport) runSyntheticProbeLoop() {
 
 func (s *WsMuxTransport) executeSyntheticProbe(task probeTask) {
 	if s.ctx.Err() != nil {
+		s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
 		return
 	}
+
+	// Single end-to-end deadline covering smux OpenStream, target write,
+	// bidirectional transfer, AND stream.Close (smux v1.5.27 uses a 30s
+	// internal writeTimeout for OpenStream/FIN that ignores stream deadlines).
+	// Because task.session is reserved exclusively as an idle probe socket,
+	// force-closing it on timeout unblocks immediately without touching any
+	// user streams.
+	probeCtx, probeCancel := context.WithTimeout(s.ctx, s.config.ProbeTimeout)
+	defer probeCancel()
+
+	var timedOut atomic.Bool
+	stopWatch := context.AfterFunc(probeCtx, func() {
+		timedOut.Store(true)
+		task.session.forceClose()
+	})
+	defer stopWatch()
 
 	stream, err := task.session.session.OpenStream()
 	if err != nil {
@@ -353,16 +370,14 @@ func (s *WsMuxTransport) executeSyntheticProbe(task probeTask) {
 		}
 		return
 	}
-	defer stream.Close()
 
-	stopCancel := context.AfterFunc(s.ctx, func() {
-		_ = stream.SetDeadline(time.Now())
-		_ = stream.Close()
-	})
-	defer stopCancel()
-
-	_ = stream.SetWriteDeadline(time.Now().Add(s.config.ProbeTimeout))
+	rem := time.Until(func() time.Time { d, _ := probeCtx.Deadline(); return d }())
+	if rem <= 0 {
+		rem = time.Millisecond
+	}
+	_ = stream.SetWriteDeadline(time.Now().Add(rem))
 	if err := utils.SendBinaryString(stream, utils.ProbeStreamTarget); err != nil {
+		_ = stream.Close()
 		_, nextBackoff := s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
 		if s.ctx.Err() == nil {
 			s.logger.Warnf("path %q: synthetic probe target write on session #%d failed: %v (next probe in %s)",
@@ -371,12 +386,37 @@ func (s *WsMuxTransport) executeSyntheticProbe(task probeTask) {
 		return
 	}
 
-	tcpLevelByte, err := utils.RunSyntheticProbe(stream, s.config.ProbePayloadBytes, s.config.ProbeTimeout)
-	if err != nil {
+	rem = time.Until(func() time.Time { d, _ := probeCtx.Deadline(); return d }())
+	if rem <= 0 {
+		rem = time.Millisecond
+	}
+	tcpLevelByte, err := utils.RunSyntheticProbe(stream, s.config.ProbePayloadBytes, rem)
+	_ = stream.Close()
+	if err != nil || timedOut.Load() {
 		_, nextBackoff := s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
 		if s.ctx.Err() == nil {
 			s.logger.Warnf("path %q: synthetic probe (%d bytes) on session #%d failed: %v (next probe in %s)",
 				task.pathName, s.config.ProbePayloadBytes, task.session.id, err, nextBackoff)
+		}
+		return
+	}
+
+	// Stop the watchdog now that all network I/O finished cleanly. If stopWatch
+	// returns false, the timeout callback already fired and force-closed the session.
+	if !stopWatch() || timedOut.Load() {
+		_, nextBackoff := s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
+		if s.ctx.Err() == nil {
+			s.logger.Warnf("path %q: synthetic probe (%d bytes) on session #%d timed out at completion (next probe in %s)",
+				task.pathName, s.config.ProbePayloadBytes, task.session.id, nextBackoff)
+		}
+		return
+	}
+
+	if tcpLevelByte == utils.ProbeStatusUnavailable {
+		_, nextBackoff := s.scheduler.completeProbe(task, false, network.TCPHealthSevere, time.Time{})
+		if s.ctx.Err() == nil {
+			s.logger.Warnf("path %q: synthetic probe (%d bytes) on session #%d lacked post-transfer WAN TCP_INFO; staying demoted (next probe in %s)",
+				task.pathName, s.config.ProbePayloadBytes, task.session.id, nextBackoff)
 		}
 		return
 	}
@@ -552,7 +592,7 @@ func (s *WsMuxTransport) drainLocalChannel() {
 
 func (s *WsMuxTransport) handleControlConnection(pathName, clientID string, epoch uint64, priority, weight, basePool, maxPool int, conn *websocket.Conn) {
 	pathCtx, pathCancel := context.WithCancel(s.ctx)
-	accepted, state, reqCh, oldConn, oldCancel, staleSessions := s.scheduler.registerControl(
+	accepted, state, reqCh, pathStateCh, oldConn, oldCancel, staleSessions := s.scheduler.registerControl(
 		pathName, clientID, epoch, priority, weight, basePool, conn, pathCancel,
 	)
 	if !accepted {
@@ -578,7 +618,7 @@ func (s *WsMuxTransport) handleControlConnection(pathName, clientID string, epoc
 	s.logger.Infof("path %q: control channel established (priority=%d, weight=%d, epoch=%d, remote=%s)",
 		pathName, priority, weight, epoch, conn.RemoteAddr().String())
 
-	go s.runPathControlLoop(pathCtx, pathCancel, state, conn, reqCh)
+	go s.runPathControlLoop(pathCtx, pathCancel, state, conn, reqCh, pathStateCh)
 }
 
 func (s *WsMuxTransport) runPathControlLoop(
@@ -587,6 +627,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 	state *serverPathState,
 	conn *websocket.Conn,
 	reqCh chan struct{},
+	pathStateCh chan bool,
 ) {
 	var timedOut atomic.Bool
 	defer func() {
@@ -713,6 +754,18 @@ func (s *WsMuxTransport) runPathControlLoop(
 				if pathCtx.Err() == nil {
 					markWriteErr(err)
 					s.logger.Warnf("path %q: failed to request new tunnel session: %v", state.name, err)
+				}
+				pathCancel()
+				utils.ForceClose(conn.NetConn(), conn)
+				<-readerDone
+				return
+			}
+
+		case demoted := <-pathStateCh:
+			if err := sendFrame(utils.EncodePathState(demoted)); err != nil {
+				if pathCtx.Err() == nil {
+					markWriteErr(err)
+					s.logger.Warnf("path %q: failed to send path state update: %v", state.name, err)
 				}
 				pathCancel()
 				utils.ForceClose(conn.NetConn(), conn)

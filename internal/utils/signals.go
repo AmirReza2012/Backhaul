@@ -10,4 +10,5 @@ const (
 	SG_RTT                      // For RTT measurment
 	SG_PathHealth               // client -> server WAN path health summary
 	SG_SessionEvict             // client -> server immediate session eviction/close notification
+	SG_PathState                // server -> client authoritative path circuit state (healthy/demoted)
 )

@@ -7,7 +7,8 @@ import (
 
 // evictionThrottle bounds client session replenishment during WAN TCP_INFO
 // eviction storms (where handshakes keep succeeding while data flows collapse)
-// without coupling to handshake dial backoff.
+// and while the server has explicitly demoted the path, without coupling to
+// handshake dial backoff.
 type evictionThrottle struct {
 	mu          sync.Mutex
 	window      time.Duration
@@ -16,6 +17,7 @@ type evictionThrottle struct {
 
 	evictTimes         []time.Time
 	throttled          bool
+	serverDemoted      bool
 	backoff            time.Duration
 	nextDialAt         time.Time
 	lastEvictAt        time.Time
@@ -64,7 +66,7 @@ func (t *evictionThrottle) pruneLocked(now time.Time) {
 	t.evictTimes = kept
 }
 
-func (t *evictionThrottle) recordEvictions(now time.Time, count, healthyRemaining, basePool int, totalStreams uint64) int {
+func (t *evictionThrottle) recordEvictions(now time.Time, count, healthyRemaining, basePool int, progressedStreams uint64) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -74,7 +76,7 @@ func (t *evictionThrottle) recordEvictions(now time.Time, count, healthyRemainin
 	}
 	if count > 0 {
 		t.lastEvictAt = now
-		t.streamsAtLastEvict = totalStreams
+		t.streamsAtLastEvict = progressedStreams
 		if healthyRemaining == 0 || len(t.evictTimes) >= clientStormThreshold(basePool) {
 			t.throttled = true
 			if t.backoff <= 0 {
@@ -91,18 +93,18 @@ func (t *evictionThrottle) recordEvictions(now time.Time, count, healthyRemainin
 	return len(t.evictTimes)
 }
 
-// maybeRecoverWithTraffic clears throttling without a synthetic probe ONLY when
-// real streams have flowed since the last eviction with healthy sessions and no
-// further evictions for the full window (e.g. single-path fallback recovery).
-// An idle demoted path must stay throttled at 1 probe socket until a synthetic
-// data probe passes.
-func (t *evictionThrottle) maybeRecoverWithTraffic(now time.Time, healthySessions int, totalStreams uint64) (int, bool) {
+// maybeRecoverWithTraffic clears local eviction throttling without a server
+// confirmation ONLY when real payload-forwarding streams progressed since the
+// last eviction with healthy sessions and no further evictions for the full
+// window (e.g. single-path fallback recovery). It never overrides an active
+// serverDemoted state.
+func (t *evictionThrottle) maybeRecoverWithTraffic(now time.Time, healthySessions int, progressedStreams uint64) (int, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.pruneLocked(now)
 	recovered := false
-	if t.throttled && healthySessions > 0 && totalStreams > t.streamsAtLastEvict && !t.lastEvictAt.IsZero() && now.Sub(t.lastEvictAt) >= t.window {
+	if t.throttled && !t.serverDemoted && healthySessions > 0 && progressedStreams > t.streamsAtLastEvict && !t.lastEvictAt.IsZero() && now.Sub(t.lastEvictAt) >= t.window {
 		t.throttled = false
 		t.backoff = 0
 		t.nextDialAt = time.Time{}
@@ -110,6 +112,12 @@ func (t *evictionThrottle) maybeRecoverWithTraffic(now time.Time, healthySession
 		recovered = true
 	}
 	return len(t.evictTimes), recovered
+}
+
+func (t *evictionThrottle) markServerDemoted() {
+	t.mu.Lock()
+	t.serverDemoted = true
+	t.mu.Unlock()
 }
 
 func (t *evictionThrottle) recentCount(now time.Time) int {
@@ -124,6 +132,7 @@ func (t *evictionThrottle) recoverOnHealthyProbe() {
 	defer t.mu.Unlock()
 
 	t.throttled = false
+	t.serverDemoted = false
 	t.backoff = 0
 	t.nextDialAt = time.Time{}
 	t.evictTimes = nil
@@ -142,7 +151,7 @@ func (t *evictionThrottle) canDial(now time.Time) bool {
 func (t *evictionThrottle) isThrottled() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.throttled
+	return t.throttled || t.serverDemoted
 }
 
 func (t *evictionThrottle) effectivePool(basePool int) int {
@@ -150,7 +159,7 @@ func (t *evictionThrottle) effectivePool(basePool int) int {
 		basePool = 1
 	}
 	t.mu.Lock()
-	throttled := t.throttled
+	throttled := t.throttled || t.serverDemoted
 	t.mu.Unlock()
 	if throttled {
 		return 1
