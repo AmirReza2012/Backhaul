@@ -22,7 +22,7 @@ var (
 )
 
 // Define the version of the application (overridable via -ldflags "-X main.version=...")
-var version = "v0.8.1"
+var version = "v0.8.2"
 
 func main() {
 	configPath = flag.String("c", "", "path to the configuration file (TOML format)")
