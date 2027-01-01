@@ -45,17 +45,17 @@ func TestPathHealthSignalCodec(t *testing.T) {
 
 func TestSessionEvictCodec(t *testing.T) {
 	ids := []uint64{101, 202, 303, 999999999}
-	raw := EncodeSessionEvict(EvictReasonTCPSevere, ids)
+	raw := EncodeSessionEvict(EvictReasonTCPSevere, 42, ids)
 	if len(raw) == 0 || raw[0] != SG_SessionEvict {
 		t.Fatalf("expected SG_SessionEvict frame, got %x", raw)
 	}
 
-	reason, gotIDs, ok := DecodeSessionEvict(raw)
+	reason, seq, gotIDs, ok := DecodeSessionEvict(raw)
 	if !ok {
 		t.Fatalf("DecodeSessionEvict failed for valid frame")
 	}
-	if reason != EvictReasonTCPSevere {
-		t.Fatalf("reason = %d, want %d", reason, EvictReasonTCPSevere)
+	if reason != EvictReasonTCPSevere || seq != 42 {
+		t.Fatalf("reason=%d seq=%d, want (%d, 42)", reason, seq, EvictReasonTCPSevere)
 	}
 	if len(gotIDs) != len(ids) {
 		t.Fatalf("len(ids) = %d, want %d", len(gotIDs), len(ids))
@@ -67,22 +67,29 @@ func TestSessionEvictCodec(t *testing.T) {
 	}
 
 	// Reject truncated and mismatched length frames.
-	if _, _, ok := DecodeSessionEvict([]byte{SG_SessionEvict, byte(EvictReasonTCPSevere), 0, 2, 0, 0, 0, 1}); ok {
+	if _, _, _, ok := DecodeSessionEvict([]byte{SG_SessionEvict, byte(EvictReasonTCPSevere), 0, 2, 0, 0, 0, 1, 0, 0, 0, 1}); ok {
 		t.Fatalf("expected truncated session evict frame to fail decoding")
 	}
-	if _, _, ok := DecodeSessionEvict([]byte{SG_SessionEvict, byte(EvictReasonTCPSevere), 0, 0}); ok {
+	if _, _, _, ok := DecodeSessionEvict([]byte{SG_SessionEvict, byte(EvictReasonTCPSevere), 0, 0, 0, 0, 0, 1}); ok {
 		t.Fatalf("expected empty session evict list to fail decoding")
+	}
+
+	ackRaw := EncodeSessionEvictAck(42)
+	ackSeq, ok := DecodeSessionEvictAck(ackRaw)
+	if !ok || ackSeq != 42 {
+		t.Fatalf("DecodeSessionEvictAck: got (%d, %v), want (42, true)", ackSeq, ok)
+	}
+	if _, ok := DecodeSessionEvictAck([]byte{SG_SessionEvictAck, 1, 2}); ok {
+		t.Fatalf("expected truncated ack to fail decoding")
 	}
 }
 
 func TestPathStateCodec(t *testing.T) {
-	demoted, ok := DecodePathState(EncodePathState(true))
-	if !ok || !demoted {
-		t.Fatalf("expected demoted=true, ok=true; got demoted=%v ok=%v", demoted, ok)
-	}
-	demoted, ok = DecodePathState(EncodePathState(false))
-	if !ok || demoted {
-		t.Fatalf("expected demoted=false, ok=true; got demoted=%v ok=%v", demoted, ok)
+	for _, want := range []byte{PathStateHealthy, PathStateDemoted, PathStatePromoted} {
+		got, ok := DecodePathState(EncodePathState(want))
+		if !ok || got != want {
+			t.Fatalf("expected state=%d ok=true; got state=%d ok=%v", want, got, ok)
+		}
 	}
 	if _, ok := DecodePathState([]byte{SG_PathState, 99}); ok {
 		t.Fatalf("expected invalid path state value to fail decoding")

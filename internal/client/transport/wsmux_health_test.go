@@ -319,7 +319,7 @@ func TestClientEvictionThrottleAndControlSignaling(t *testing.T) {
 		frame := <-ctrlOut
 		switch frame[0] {
 		case utils.SG_SessionEvict:
-			reason, ids, ok := utils.DecodeSessionEvict(frame)
+			reason, _, ids, ok := utils.DecodeSessionEvict(frame)
 			if !ok || reason != utils.EvictReasonTCPSevere {
 				t.Fatalf("unexpected SG_SessionEvict frame: reason=%d ok=%v", reason, ok)
 			}
@@ -474,17 +474,10 @@ func TestClientHealthReportRetryOnFullChannelAndProbeRetransDelta(t *testing.T) 
 		t.Fatalf("expected high TotalRetrans delta (+6) during probe to report TCPHealthDegraded, got %d", levelByte)
 	}
 
-	// 3. Missing post-transfer WAN TCP_INFO after valid pre-transfer WAN sample must report ProbeStatusUnavailable.
-	mu.Lock()
-	probeCalls = 0
-	mu.Unlock()
+	// 3. Missing BOTH pre and post TCP_INFO on a known WAN-capable socket must still report ProbeStatusUnavailable.
+	cachedWAN := network.TCPHealthInfo{Supported: true, Established: true, Loopback: false, SndCwnd: 10}
+	entry.lastTCPInfo.Store(&cachedWAN)
 	client.tcpProbe = func(net.Conn) network.TCPHealthInfo {
-		mu.Lock()
-		defer mu.Unlock()
-		probeCalls++
-		if probeCalls == 1 {
-			return network.TCPHealthInfo{Supported: true, Established: true, Loopback: false, SndCwnd: 10}
-		}
 		return network.TCPHealthInfo{Supported: false}
 	}
 	go func() {
@@ -504,10 +497,11 @@ func TestClientHealthReportRetryOnFullChannelAndProbeRetransDelta(t *testing.T) 
 		t.Fatalf("RunSyntheticProbe 2: %v", err)
 	}
 	if levelByte2 != utils.ProbeStatusUnavailable {
-		t.Fatalf("expected ProbeStatusUnavailable (0xff) when post-transfer WAN TCP_INFO fails, got 0x%x", levelByte2)
+		t.Fatalf("expected ProbeStatusUnavailable (0xff) when both pre/post WAN TCP_INFO fail on known-WAN socket, got 0x%x", levelByte2)
 	}
 
-	// 4. Pending eviction queue retains unsent batches (>256 IDs) when control is disconnected and flushes in chunks.
+	// 4. Pending eviction queue retains unacknowledged batches across reconnects until SG_SessionEvictAck arrives,
+	// splits >256 IDs into chunks, ignores stale-epoch regressions, and reconciles on overflow (>1024).
 	w.setControlWriteChan(nil)
 	ids := make([]uint64, 300)
 	for i := range ids {
@@ -519,41 +513,109 @@ func TestClientHealthReportRetryOnFullChannelAndProbeRetransDelta(t *testing.T) 
 	w.flushPendingEvicts()
 
 	seen := make(map[uint64]bool, 300)
-	batches := 0
+	var seqs []uint32
 	for len(outCh) > 0 {
 		frame := <-outCh
-		reason, gotIDs, ok := utils.DecodeSessionEvict(frame)
-		if !ok || reason != utils.EvictReasonTCPSevere {
-			t.Fatalf("unexpected flushed evict frame: reason=%d ok=%v", reason, ok)
+		reason, seq, gotIDs, ok := utils.DecodeSessionEvict(frame)
+		if !ok || reason != utils.EvictReasonTCPSevere || seq == 0 {
+			t.Fatalf("unexpected flushed evict frame: reason=%d seq=%d ok=%v", reason, seq, ok)
 		}
-		batches++
+		seqs = append(seqs, seq)
 		for _, id := range gotIDs {
 			seen[id] = true
 		}
 	}
-	if batches != 2 || len(seen) != 300 {
-		t.Fatalf("expected 300 queued evictions flushed in 2 chunks (256+44), got batches=%d uniqueIDs=%d", batches, len(seen))
+	if len(seqs) != 2 || len(seen) != 300 {
+		t.Fatalf("expected 300 queued evictions flushed in 2 chunks (256+44), got batches=%d uniqueIDs=%d", len(seqs), len(seen))
 	}
 
-	// 5. totalStreams alone (pre-dial) must NOT un-throttle; only progressedStreams (or server SG_PathState) does.
+	// Simulate same-epoch reconnect BEFORE ack: resetInFlightEvicts + flushPendingEvicts MUST re-deliver all 300 IDs!
+	w.resetInFlightEvicts()
+	w.flushPendingEvicts()
+	var retrySeqs []uint32
+	retryCount := 0
+	for len(outCh) > 0 {
+		frame := <-outCh
+		_, seq, gotIDs, ok := utils.DecodeSessionEvict(frame)
+		if !ok {
+			t.Fatalf("invalid retried evict frame")
+		}
+		retrySeqs = append(retrySeqs, seq)
+		retryCount += len(gotIDs)
+	}
+	if retryCount != 300 {
+		t.Fatalf("expected all 300 unacknowledged IDs retried after reconnect, got %d", retryCount)
+	}
+	// Acknowledge both batches -> queue becomes empty!
+	for _, seq := range retrySeqs {
+		w.ackSessionEvictBatch(seq)
+	}
+	w.resetInFlightEvicts()
+	w.flushPendingEvicts()
+	if len(outCh) != 0 {
+		t.Fatalf("expected 0 pending evictions after ack, got %d frames", len(outCh))
+	}
+
+	// Overflow > 1024 triggers epoch advancement reconciliation instead of silently dropping IDs!
+	epochBefore, _ := w.currentEpoch()
+	w.setControlWriteChan(nil)
+	huge := make([]uint64, 1025)
+	for i := range huge {
+		huge[i] = uint64(i + 1)
+	}
+	w.enqueueSessionEvicts(epochBefore, utils.EvictReasonTCPSevere, huge)
+	epochAfter, _ := w.currentEpoch()
+	if epochAfter <= epochBefore {
+		t.Fatalf("expected >1024 eviction overflow to trigger epoch bump reconciliation (before=%d after=%d)", epochBefore, epochAfter)
+	}
+	// Stale old-epoch eviction call must NOT roll back pendingEvictEpoch or wipe newer entries!
+	w.enqueueSessionEvicts(epochAfter, utils.EvictReasonTCPSevere, []uint64{9001})
+	w.enqueueSessionEvicts(epochBefore, utils.EvictReasonClosed, []uint64{1})
+	w.setControlWriteChan(outCh)
+	w.flushPendingEvicts()
+	if len(outCh) != 1 {
+		t.Fatalf("expected newer-epoch eviction 9001 preserved after stale-epoch call, got %d frames", len(outCh))
+	}
+	<-outCh
+
+	// 5. Server restart healthy sync (onServerPathStateSync(false)) clears serverDemoted without wiping
+	// active local WAN eviction throttling, and clears throttling completely when no recent evictions remain.
 	w.evictThrottle.recordEvictions(now, 2, 0, 4, 0)
-	w.totalStreams.Add(10)
-	_, rec := w.evictThrottle.maybeRecoverWithTraffic(now.Add(60*time.Second), 1, w.progressedStreams.Load())
-	if rec || !w.evictThrottle.isThrottled() {
-		t.Fatalf("pre-dial totalStreams without payload progress must not clear eviction throttle")
-	}
-	w.progressedStreams.Add(1)
-	_, rec = w.evictThrottle.maybeRecoverWithTraffic(now.Add(60*time.Second), 1, w.progressedStreams.Load())
-	if !rec || w.evictThrottle.isThrottled() {
-		t.Fatalf("expected real payload progress past window to clear local eviction throttle")
-	}
-	// If server explicitly marked path demoted, local traffic recovery does NOT override serverDemoted.
 	w.evictThrottle.markServerDemoted()
-	if !w.evictThrottle.isThrottled() || w.effectiveBasePool() != 1 {
-		t.Fatalf("expected markServerDemoted to throttle effective pool to 1")
+	w.onServerPathStateSync(false)
+	if !w.evictThrottle.isThrottled() {
+		t.Fatalf("connect-time healthy sync must preserve active local WAN eviction throttle while recent evictions exist")
 	}
-	w.onProbeHealthy()
+	// Once local eviction window expires (no recent evictions) and server reports healthy, throttle clears cleanly.
+	now = now.Add(60 * time.Second)
+	w.onServerPathStateSync(false)
 	if w.evictThrottle.isThrottled() || w.effectiveBasePool() != 4 {
-		t.Fatalf("expected server healthy confirmation (onProbeHealthy) to clear serverDemoted and restore pool=4")
+		t.Fatalf("expected server healthy sync after eviction window to clear throttle and restore pool=4")
+	}
+	// Pure serverDemoted (no local evictions) clears immediately on server healthy sync (server restart scenario).
+	w.evictThrottle.markServerDemoted()
+	w.onServerPathStateSync(false)
+	if w.evictThrottle.isThrottled() || w.effectiveBasePool() != 4 {
+		t.Fatalf("expected server restart healthy sync to clear serverDemoted immediately")
+	}
+
+	// 6. hasIdleSession allows dialing a dedicated probe socket even when >=2 sessions are busy!
+	sA, rA, cA := newTestClientSmux(t)
+	defer cA()
+	sB, rB, cB := newTestClientSmux(t)
+	defer cB()
+	eA := &clientSessionEntry{id: 801, session: sA, rawConn: rA}
+	eB := &clientSessionEntry{id: 802, session: sB, rawConn: rB}
+	eA.activeStreams.Store(1)
+	eB.activeStreams.Store(1)
+	w.sessMu.Lock()
+	w.sessions = map[*smux.Session]*clientSessionEntry{sA: eA, sB: eB}
+	w.sessMu.Unlock()
+	if w.hasIdleSession() {
+		t.Fatalf("expected hasIdleSession=false when both sessions carry active streams")
+	}
+	eB.activeStreams.Store(0)
+	if !w.hasIdleSession() {
+		t.Fatalf("expected hasIdleSession=true when session B is idle")
 	}
 }

@@ -120,6 +120,25 @@ func (t *evictionThrottle) markServerDemoted() {
 	t.mu.Unlock()
 }
 
+// clearServerDemoted reconciles connect-time healthy server state: always clears
+// serverDemoted, and also clears stale local throttling if no recent evictions
+// remain in the rolling window (e.g. a dropped promotion frame before reconnect),
+// while preserving active local WAN eviction-storm throttling.
+func (t *evictionThrottle) clearServerDemoted(now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	was := t.throttled || t.serverDemoted
+	t.serverDemoted = false
+	t.pruneLocked(now)
+	if t.throttled && len(t.evictTimes) == 0 {
+		t.throttled = false
+		t.backoff = 0
+		t.nextDialAt = time.Time{}
+	}
+	return was && !t.throttled
+}
+
 func (t *evictionThrottle) recentCount(now time.Time) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()

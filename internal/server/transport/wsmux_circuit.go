@@ -145,15 +145,24 @@ func (c *pathCircuit) recordEviction(now time.Time, healthySessions, basePool in
 
 // recordClientHealth evaluates a client-reported WAN TCP_INFO summary and trips
 // the circuit immediately when the client observes complete WAN degradation or
-// an eviction storm across the path. Ignores stale pre-promotion eviction counts
-// carried by in-flight frames after a synthetic probe promotion.
+// an eviction storm across the path. After promotion, bounds recent eviction
+// counts to the delta above promotedClientEvictions so a single post-promotion
+// eviction or in-flight pre-promotion summary cannot re-trip the circuit.
 func (c *pathCircuit) recordClientHealth(now time.Time, h utils.PathHealthSignal, basePool int) bool {
 	if c.state != circuitHealthy || !h.HasWANInfo {
 		return false
 	}
-	hasNewEvictions := c.lastPromotedAt.IsZero() || h.TotalTCPEvictions > c.promotedClientEvictions
-	allWANUnhealthy := h.HealthySessions == 0 && (h.DegradedSessions > 0 || (hasNewEvictions && (h.RecentEvictions >= 2 || h.Throttled)))
-	evictionStorm := hasNewEvictions && int(h.RecentEvictions) >= pathStormThreshold(basePool)
+	effectiveRecent := uint64(h.RecentEvictions)
+	if !c.lastPromotedAt.IsZero() {
+		if h.TotalTCPEvictions <= c.promotedClientEvictions {
+			effectiveRecent = 0
+		} else if delta := h.TotalTCPEvictions - c.promotedClientEvictions; delta < effectiveRecent {
+			effectiveRecent = delta
+		}
+	}
+	throttledFresh := h.Throttled && (c.lastPromotedAt.IsZero() || effectiveRecent > 0)
+	allWANUnhealthy := h.HealthySessions == 0 && (h.DegradedSessions > 0 || effectiveRecent >= 2 || throttledFresh)
+	evictionStorm := effectiveRecent >= uint64(pathStormThreshold(basePool))
 	if allWANUnhealthy || evictionStorm {
 		c.trip(now)
 		return true

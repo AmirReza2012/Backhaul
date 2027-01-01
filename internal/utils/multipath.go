@@ -22,6 +22,7 @@ const (
 	HeaderPathMaxPool        = "X-Path-Max-Pool"
 	HeaderSessionID          = "X-Session-Id"
 	HeaderHeartbeatTimeoutMs = "X-Heartbeat-Timeout-Ms"
+	HeaderPathState          = "X-Path-State"
 
 	// TunnelReadyByte is sent by the wsmux/wssmux client on the raw connection
 	// immediately after HTTP 101 Upgrade completes, before either side starts
@@ -49,8 +50,12 @@ const (
 	MaxSessionEvictBatch = 256
 
 	// Path state codes carried in SG_PathState frames (server -> client).
-	PathStateHealthy byte = 0
-	PathStateDemoted byte = 1
+	// PathStateHealthy syncs current healthy state (clearing serverDemoted without
+	// wiping active local WAN eviction throttling); PathStatePromoted confirms
+	// synthetic probe promotion (clearing both server and local throttling).
+	PathStateHealthy  byte = 0
+	PathStateDemoted  byte = 1
+	PathStatePromoted byte = 2
 
 	pathHealthFlagWANInfo   byte = 1 << 0
 	pathHealthFlagThrottled byte = 1 << 1
@@ -117,62 +122,74 @@ func DecodePathHealth(msg []byte) (PathHealthSignal, bool) {
 }
 
 // EncodePathState encodes an authoritative server->client SG_PathState frame.
-func EncodePathState(demoted bool) []byte {
-	state := PathStateHealthy
-	if demoted {
-		state = PathStateDemoted
-	}
+func EncodePathState(state byte) []byte {
 	return []byte{SG_PathState, state}
 }
 
 // DecodePathState parses an SG_PathState frame.
-func DecodePathState(msg []byte) (demoted bool, ok bool) {
+func DecodePathState(msg []byte) (state byte, ok bool) {
 	if len(msg) != 2 || msg[0] != SG_PathState {
-		return false, false
+		return 0, false
 	}
 	switch msg[1] {
-	case PathStateHealthy:
-		return false, true
-	case PathStateDemoted:
-		return true, true
+	case PathStateHealthy, PathStateDemoted, PathStatePromoted:
+		return msg[1], true
 	default:
-		return false, false
+		return 0, false
 	}
 }
 
 // EncodeSessionEvict encodes a batch of client session IDs evicted or closed
-// by the client so the server can immediately tear down matching sessions even
-// when WAN FIN packets are lost behind a local proxy.
-func EncodeSessionEvict(reason EvictReason, sessionIDs []uint64) []byte {
+// by the client with a batch sequence number for server acknowledgement.
+func EncodeSessionEvict(reason EvictReason, seq uint32, sessionIDs []uint64) []byte {
 	n := len(sessionIDs)
 	if n > MaxSessionEvictBatch {
 		n = MaxSessionEvictBatch
 	}
-	buf := make([]byte, 4+8*n)
+	buf := make([]byte, 8+8*n)
 	buf[0] = SG_SessionEvict
 	buf[1] = byte(reason)
 	binary.BigEndian.PutUint16(buf[2:4], uint16(n))
+	binary.BigEndian.PutUint32(buf[4:8], seq)
 	for i := 0; i < n; i++ {
-		binary.BigEndian.PutUint64(buf[4+8*i:12+8*i], sessionIDs[i])
+		binary.BigEndian.PutUint64(buf[8+8*i:16+8*i], sessionIDs[i])
 	}
 	return buf
 }
 
 // DecodeSessionEvict parses an SG_SessionEvict frame.
-func DecodeSessionEvict(msg []byte) (reason EvictReason, sessionIDs []uint64, ok bool) {
-	if len(msg) < 4 || msg[0] != SG_SessionEvict {
-		return 0, nil, false
+func DecodeSessionEvict(msg []byte) (reason EvictReason, seq uint32, sessionIDs []uint64, ok bool) {
+	if len(msg) < 8 || msg[0] != SG_SessionEvict {
+		return 0, 0, nil, false
 	}
 	reason = EvictReason(msg[1])
 	count := int(binary.BigEndian.Uint16(msg[2:4]))
-	if count == 0 || count > MaxSessionEvictBatch || len(msg) != 4+8*count {
-		return 0, nil, false
+	seq = binary.BigEndian.Uint32(msg[4:8])
+	if count == 0 || count > MaxSessionEvictBatch || len(msg) != 8+8*count {
+		return 0, 0, nil, false
 	}
 	ids := make([]uint64, count)
 	for i := 0; i < count; i++ {
-		ids[i] = binary.BigEndian.Uint64(msg[4+8*i : 12+8*i])
+		ids[i] = binary.BigEndian.Uint64(msg[8+8*i : 16+8*i])
 	}
-	return reason, ids, true
+	return reason, seq, ids, true
+}
+
+// EncodeSessionEvictAck encodes a 5-byte server->client acknowledgement for a
+// processed SG_SessionEvict batch sequence number.
+func EncodeSessionEvictAck(seq uint32) []byte {
+	buf := make([]byte, 5)
+	buf[0] = SG_SessionEvictAck
+	binary.BigEndian.PutUint32(buf[1:5], seq)
+	return buf
+}
+
+// DecodeSessionEvictAck parses a 5-byte SG_SessionEvictAck frame.
+func DecodeSessionEvictAck(msg []byte) (seq uint32, ok bool) {
+	if len(msg) != 5 || msg[0] != SG_SessionEvictAck {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(msg[1:5]), true
 }
 
 func makeProbePayload(size int) []byte {

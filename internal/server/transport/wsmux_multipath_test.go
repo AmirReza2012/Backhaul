@@ -2459,3 +2459,138 @@ func TestWSMuxClientTCPInfoFailoverAndZombieEvictionBehindProxy(t *testing.T) {
 		return ok && rep.ActivePriorityTier == 1 && p1.CircuitState == "healthy" && p1.ActiveSessions == 4
 	})
 }
+
+func TestWSMuxDemotedSinglePathRecoversUnderSustainedLongLivedStreams(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr := startEchoServer(t, ctx)
+
+	srv := servertransport.NewWSMuxServer(ctx, &servertransport.WsMuxConfig{
+		BindAddr:               "127.0.0.1:0",
+		Token:                  "solo-recover-token",
+		Ports:                  []string{"127.0.0.1:0=" + echoAddr},
+		Nodelay:                true,
+		KeepAlive:              10 * time.Second,
+		Heartbeat:              200 * time.Millisecond,
+		HeartbeatTimeout:       2 * time.Second,
+		Spillover:              false,
+		ScaleCooldown:          50 * time.Millisecond,
+		MuxCon:                 1,
+		MuxVersion:             2,
+		Mode:                   config.WSMUX,
+		HealthProbeInterval:    80 * time.Millisecond,
+		PathEvictionWindow:     30 * time.Second,
+		CircuitBaseBackoff:     250 * time.Millisecond,
+		CircuitMaxBackoff:      1000 * time.Millisecond,
+		CircuitStabilityWindow: 2 * time.Second,
+		ProbeInterval:          60 * time.Millisecond,
+		ProbeTimeout:           600 * time.Millisecond,
+		ProbePayloadBytes:      16 * 1024,
+	}, quietLogger())
+	if err := srv.StartWithError(); err != nil {
+		t.Fatalf("server StartWithError: %v", err)
+	}
+	<-srv.Ready()
+
+	var degraded atomic.Bool
+	clientTCPProbe := func(raw net.Conn) network.TCPHealthInfo {
+		if degraded.Load() {
+			return network.TCPHealthInfo{
+				Supported: true, Established: true, Loopback: false,
+				RTO: 3500 * time.Millisecond, RTT: 900 * time.Millisecond, SndCwnd: 2, Unacked: 1, Backoff: 1,
+			}
+		}
+		return network.TCPHealthInfo{
+			Supported: true, Established: true, Loopback: false,
+			RTO: 240 * time.Millisecond, RTT: 40 * time.Millisecond, SndCwnd: 20,
+		}
+	}
+
+	clnt := clienttransport.NewWSMuxClient(ctx, &clienttransport.WsMuxConfig{
+		Token:               "solo-recover-token",
+		Nodelay:             true,
+		KeepAlive:           10 * time.Second,
+		RetryInterval:       100 * time.Millisecond,
+		DialTimeOut:         2 * time.Second,
+		ReplenishInterval:   80 * time.Millisecond,
+		HealthProbeInterval: 80 * time.Millisecond,
+		TCPProbe:            clientTCPProbe,
+		MuxVersion:          2,
+		Mode:                config.WSMUX,
+		Paths: []config.ClientPathConfig{
+			{
+				Name:           "solo",
+				RemoteAddr:     srv.TunnelAddr(),
+				Priority:       1,
+				Weight:         1,
+				ConnectionPool: 2,
+				MaxPool:        4,
+			},
+		},
+	}, quietLogger())
+	clnt.Start()
+
+	waitFor(t, 5*time.Second, "solo path up with 2 sessions", func() bool {
+		p, ok := findPath(srv.PathStatus(), "solo")
+		return ok && p.ActiveSessions == 2 && p.CircuitState == "healthy"
+	})
+
+	forwardAddr := srv.LocalAddrs()[0]
+
+	// Hold 2 long-lived active streams occupying BOTH sessions (mux_con=1, connection_pool=2).
+	var held []net.Conn
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		c, err := net.DialTimeout("tcp", forwardAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial held stream %d: %v", i, err)
+		}
+		msg := []byte(fmt.Sprintf("hold-%d", i))
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write(msg); err != nil {
+			t.Fatalf("write held stream %d: %v", i, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("read held stream %d: %v", i, err)
+		}
+		_ = c.SetDeadline(time.Time{})
+		held = append(held, c)
+	}
+
+	// Demote path while both sessions carry live streams (TCPHealthDegraded spares existing pool).
+	degraded.Store(true)
+	waitFor(t, 4*time.Second, "solo circuit opens while 2 long-lived streams remain active", func() bool {
+		p, ok := findPath(srv.PathStatus(), "solo")
+		return ok && p.CircuitState != "healthy" && p.ActiveStreams == 2
+	})
+
+	// Recover WAN TCP health while both long-lived streams stay open -> server must request a 3rd
+	// dedicated idle probe socket (bounded by max_pool=4), probe it cleanly, and promote solo back
+	// to healthy WITHOUT dropping either long-lived stream!
+	degraded.Store(false)
+	waitFor(t, 6*time.Second, "solo recovers via dedicated 3rd probe socket despite 2 busy sessions", func() bool {
+		p, ok := findPath(srv.PathStatus(), "solo")
+		return ok && p.CircuitState == "healthy" && p.ProbesSucceeded >= 1
+	})
+
+	// Both original long-lived streams MUST still be alive and forwarding cleanly!
+	for i, c := range held {
+		msg := []byte(fmt.Sprintf("still-alive-%d", i))
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write(msg); err != nil {
+			t.Fatalf("held stream %d write failed after probe recovery: %v", i, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(c, got); err != nil {
+			t.Fatalf("held stream %d read failed after probe recovery: %v", i, err)
+		}
+	}
+	// A 3rd concurrent connection must now succeed immediately.
+	echoRoundTrip(t, forwardAddr, []byte("third-stream-after-recovery"))
+}

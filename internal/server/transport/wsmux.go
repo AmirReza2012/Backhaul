@@ -325,16 +325,22 @@ func (s *WsMuxTransport) runSyntheticProbeLoop() {
 	ticker := time.NewTicker(s.config.ProbeInterval)
 	defer ticker.Stop()
 
+	runDue := func() {
+		tasks, scaleTargets := s.scheduler.takeDueProbes(time.Time{})
+		triggerScaleChannels(scaleTargets)
+		for _, task := range tasks {
+			go s.executeSyntheticProbe(task)
+		}
+	}
+
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-s.scheduler.probeReadyNotify():
+			runDue()
 		case <-ticker.C:
-			tasks, scaleTargets := s.scheduler.takeDueProbes(time.Time{})
-			triggerScaleChannels(scaleTargets)
-			for _, task := range tasks {
-				go s.executeSyntheticProbe(task)
-			}
+			runDue()
 		}
 	}
 }
@@ -488,6 +494,11 @@ func (s *WsMuxTransport) serveTunnelListener(ln net.Listener, tlsCfg *tls.Config
 			case r.URL.Path == "/channel":
 				respHeader := http.Header{}
 				respHeader.Set(utils.HeaderHeartbeatTimeoutMs, strconv.FormatInt(s.config.HeartbeatTimeout.Milliseconds(), 10))
+				if s.scheduler.isPathDemoted(pathName) {
+					respHeader.Set(utils.HeaderPathState, "demoted")
+				} else {
+					respHeader.Set(utils.HeaderPathState, "healthy")
+				}
 				conn, err := upgrader.Upgrade(w, r, respHeader)
 				if err != nil {
 					s.logger.Errorf("path %q: failed to upgrade control connection from %s: %v", pathName, r.RemoteAddr, err)
@@ -627,7 +638,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 	state *serverPathState,
 	conn *websocket.Conn,
 	reqCh chan struct{},
-	pathStateCh chan bool,
+	pathStateCh chan byte,
 ) {
 	var timedOut atomic.Bool
 	defer func() {
@@ -641,6 +652,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 		s.logger.Infof("path %q: control channel disconnected (evicted_sessions=%d)", state.name, len(evicted))
 	}()
 
+	evictAckCh := make(chan uint32, 64)
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -681,7 +693,7 @@ func (s *WsMuxTransport) runPathControlLoop(
 				}
 
 			case utils.SG_SessionEvict:
-				if reason, ids, ok := utils.DecodeSessionEvict(msg); ok {
+				if reason, seq, ids, ok := utils.DecodeSessionEvict(msg); ok {
 					removed, tripped := s.scheduler.recordClientSessionEvict(state.name, conn, ids, reason, time.Time{})
 					if tripped {
 						s.logger.Warnf("path %q: circuit opened after client evicted %d session(s) (reason=%d, server_removed=%d)",
@@ -689,6 +701,12 @@ func (s *WsMuxTransport) runPathControlLoop(
 					} else if removed > 0 {
 						s.logger.Debugf("path %q: removed %d server session(s) matching client eviction notice (reason=%d)",
 							state.name, removed, reason)
+					}
+					select {
+					case evictAckCh <- seq:
+					case <-pathCtx.Done():
+						return
+					default:
 					}
 				}
 
@@ -761,11 +779,23 @@ func (s *WsMuxTransport) runPathControlLoop(
 				return
 			}
 
-		case demoted := <-pathStateCh:
-			if err := sendFrame(utils.EncodePathState(demoted)); err != nil {
+		case pathState := <-pathStateCh:
+			if err := sendFrame(utils.EncodePathState(pathState)); err != nil {
 				if pathCtx.Err() == nil {
 					markWriteErr(err)
 					s.logger.Warnf("path %q: failed to send path state update: %v", state.name, err)
+				}
+				pathCancel()
+				utils.ForceClose(conn.NetConn(), conn)
+				<-readerDone
+				return
+			}
+
+		case ackSeq := <-evictAckCh:
+			if err := sendFrame(utils.EncodeSessionEvictAck(ackSeq)); err != nil {
+				if pathCtx.Err() == nil {
+					markWriteErr(err)
+					s.logger.Warnf("path %q: failed to send session eviction ack: %v", state.name, err)
 				}
 				pathCancel()
 				utils.ForceClose(conn.NetConn(), conn)
