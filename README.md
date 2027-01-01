@@ -617,8 +617,9 @@ To start using the solution, you'll need to configure both server and client com
 
 * **How `[[client.paths]]` scheduling works:**
   * **Priority tiers:** Lower `priority` numbers are preferred first (`1` = primary, `2` = warm standby, etc.). Equal-priority healthy paths share traffic active-active using weighted least-loaded selection (`weight`).
-  * **Warm standby & failback:** Standby paths maintain `connection_pool` pre-connected sessions so failover on hard disconnect or `heartbeat_timeout` is immediate. Under load, the server signals `SG_Chan` to scale the path up to `max_pool`. Once higher-priority paths recover, new streams move back immediately and the server drains surplus idle sessions back down to `connection_pool` without dropping active streams.
-  * **Saturation spillover:** When `spillover = true` (default) and every session in Tier 1 reaches `mux_con`, new streams immediately spill over to Tier 2 while Tier 1 scales up. Set `spillover = false` to strictly reserve lower tiers for Tier 1 outages.
+  * **Warm standby & failback:** Standby paths maintain `connection_pool` pre-connected sessions so failover on hard disconnect, `heartbeat_timeout`, or data-plane grey failure is immediate. Under load, the server signals `SG_Chan` to scale the path up to `max_pool`. Once higher-priority paths recover, new streams move back immediately and the server drains surplus idle sessions back down to `connection_pool` without dropping active streams.
+  * **Grey-failure circuit breaker & synthetic recovery probes:** When a primary path stays control-connected but stalls data flows (e.g. packet loss/throttling behind a local TLS proxy), client `TCP_INFO` eviction/health telemetry over `/channel` and server-side stall-eviction detection demote the path (opening its circuit) and fail traffic over to the next healthy priority tier even when `spillover = false`. While demoted, client replenishment throttles down to 1 probe socket, server session count is capped at `max_pool`, and the server periodically runs bidirectional 64 KB synthetic data probes (verified with post-transfer client `TCP_INFO`) with exponential backoff (`15s → 5m`) so recovery happens without exposing user traffic to a still-broken primary.
+  * **Saturation spillover:** When `spillover = true` (default) and every healthy session in Tier 1 reaches `mux_con`, new streams immediately spill over to Tier 2 while Tier 1 scales up. Set `spillover = false` to strictly reserve lower tiers for Tier 1 outages and grey failures.
 
 ### Multi-Path Observability (`/api/paths` & `/metrics`)
 
@@ -628,6 +629,7 @@ When `web_addr` (or `web_port`) is configured on `wsmux`/`wssmux`, both server a
 * **`GET /api/paths`** — JSON report containing `role`, `active_priority_tier`, and per-path:
   * Connectivity & capacity: `state`, `up`, `control_up`, `active_sessions`, `target_pool`, `active_streams`, `max_streams`, `total_streams`
   * Session health breakdown & counters: `healthy_sessions`, `cooldown_sessions`, `suspect_sessions`, `degraded_sessions`, `stalled_streams`, `stall_evictions`, `tcp_evictions`, plus `dial_errors`, `open_errors`, `heartbeat_errors`
+  * Path circuit breaker & client WAN telemetry: `circuit_state` (`healthy`/`open`/`probing`), `circuit_cooldown_ms`, `circuit_trips`, `probes_total`, `probe_failures`, `client_has_health`, `client_healthy_sessions`, `client_degraded_sessions`, `client_tcp_evictions`, `client_throttled`
   * Control heartbeat latency: `has_rtt`, `ewma_rtt_ms`, `last_rtt_ms`, `last_heartbeat_age_ms`
   * Per-path WAN `TCP_INFO` aggregates (Linux, excluding loopback-proxied sockets): `has_tcp_info`, `tcp_loopback_only`, `tcp_cwnd_median`, `tcp_cwnd_min`, `tcp_rtt_ms_median`, `tcp_rtt_ms_max`, `tcp_rto_ms_max`, `tcp_unacked_sum`, `tcp_retrans_sum`, `tcp_total_retrans_sum`, `tcp_lost_sum`, `tcp_max_backoff`
   * Per-session details (`sessions[]`, JSON only): `#id`, `health` (`healthy`/`suspect`/`cooldown`/`degraded`), `active_streams`/`max_streams`, `consecutive_stalls`, `suspect_streams`, `cooldown_remaining_ms`, and per-socket `TCP_INFO` (`cwnd`, `rtt_ms`, `rto_ms`, `unacked`, `retrans`, `total_retrans`, `lost`, `backoff`, `retransmits`, `loopback`)
@@ -639,6 +641,7 @@ When `web_addr` (or `web_port`) is configured on `wsmux`/`wssmux`, both server a
   * `backhaul_path_rtt_ms{role,path,priority}` (EWMA), `backhaul_path_last_rtt_ms{role,path,priority}`, `backhaul_path_last_heartbeat_age_ms{role,path,priority}`
   * `backhaul_path_streams_total{role,path,priority}`, `backhaul_path_stalled_streams_total{role,path,priority}`
   * `backhaul_path_evictions_total{role,path,priority,reason}` (`stall`, `tcp_info`) and `backhaul_path_errors_total{role,path,priority,type}` (`dial`, `open`, `heartbeat`)
+  * `backhaul_path_circuit_open{role,path,priority}`, `backhaul_path_circuit_trips_total{role,path,priority}`, `backhaul_path_probes_total{role,path,priority,result}` (`ok`, `failed`), and `backhaul_path_client_throttled{role,path,priority}`
   * WAN `TCP_INFO` gauges (emitted only when `has_tcp_info = true`, omitting loopback-only and non-Linux paths): `backhaul_path_tcp_cwnd_median`, `backhaul_path_tcp_cwnd_min`, `backhaul_path_tcp_rtt_ms_median`, `backhaul_path_tcp_rtt_ms_max`, `backhaul_path_tcp_rto_ms_max`, `backhaul_path_tcp_unacked`, `backhaul_path_tcp_retrans`, `backhaul_path_tcp_total_retrans`, `backhaul_path_tcp_lost`, `backhaul_path_tcp_backoff_max`
 
 

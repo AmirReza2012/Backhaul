@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"sort"
@@ -38,6 +39,7 @@ type WsMuxTransport struct {
 	workers               []*clientPathWorker
 	nextSessionID         atomic.Uint64
 	tcpProbe              func(net.Conn) network.TCPHealthInfo
+	nowFn                 func() time.Time
 	tcpDegradedEvictTicks int32
 }
 
@@ -54,6 +56,11 @@ type WsMuxConfig struct {
 	DialTimeOut         time.Duration
 	ReplenishInterval   time.Duration
 	HealthProbeInterval time.Duration
+	EvictWindow         time.Duration
+	EvictBackoffBase    time.Duration
+	EvictBackoffMax     time.Duration
+	ProbeStreamTimeout  time.Duration
+	TCPProbe            func(net.Conn) network.TCPHealthInfo
 	MuxVersion          int
 	MaxFrameSize        int
 	MaxReceiveBuffer    int
@@ -88,23 +95,54 @@ func (e *clientSessionEntry) forceClose() {
 	}
 }
 
+func (e *clientSessionEntry) forceCloseReset() {
+	e.closed.Store(true)
+	utils.ForceCloseReset(e.rawConn, e.session)
+	if e.wsConn != nil {
+		_ = e.wsConn.Close()
+	}
+}
+
+type pendingEvictEntry struct {
+	reason  utils.EvictReason
+	sentSeq uint32
+	sentAt  time.Time
+}
+
 type clientPathWorker struct {
 	parent *WsMuxTransport
 	path   config.ClientPathConfig
 
-	controlUp       atomic.Bool
-	activeSessions  atomic.Int32
-	dialingSessions atomic.Int32
-	desiredPool     atomic.Int32
-	activeStreams   atomic.Int32
-	totalStreams    atomic.Uint64
-	dialErrors      atomic.Uint64
-	heartbeatErrors atomic.Uint64
-	tcpEvictions    atomic.Uint64
-	lastHeartbeatNs atomic.Int64
+	controlUp         atomic.Bool
+	wanTCPInfoCapable atomic.Bool
+	activeSessions    atomic.Int32
+	dialingSessions   atomic.Int32
+	desiredPool       atomic.Int32
+	activeStreams     atomic.Int32
+	totalStreams      atomic.Uint64
+	progressedStreams atomic.Uint64
+	dialErrors        atomic.Uint64
+	heartbeatErrors   atomic.Uint64
+	tcpEvictions      atomic.Uint64
+	lastHeartbeatNs   atomic.Int64
 
 	replenishCh chan struct{}
 	scaleUpCh   chan struct{}
+
+	controlMu      sync.Mutex
+	controlWriteCh chan []byte
+	controlCancel  context.CancelFunc
+
+	pendingEvictMu    sync.Mutex
+	pendingEvictEpoch uint64
+	pendingEvictSeq   uint32
+	pendingEvicts     map[uint64]*pendingEvictEntry
+
+	evictThrottle    evictionThrottle
+	healthReportMu   sync.Mutex
+	hasReportedOnce  bool
+	lastHealthSignal utils.PathHealthSignal
+	lastHealthSentAt time.Time
 
 	epochMu     sync.Mutex
 	epoch       uint64
@@ -207,6 +245,13 @@ func NewWSMuxClient(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	if cfg.HealthProbeInterval <= 0 {
 		cfg.HealthProbeInterval = 2 * time.Second
 	}
+	if cfg.ProbeStreamTimeout <= 0 {
+		cfg.ProbeStreamTimeout = 15 * time.Second
+	}
+	tcpProbe := cfg.TCPProbe
+	if tcpProbe == nil {
+		tcpProbe = network.ProbeTCPHealth
+	}
 	if cfg.MaxFrameSize <= 0 {
 		cfg.MaxFrameSize = 32768
 	}
@@ -236,7 +281,8 @@ func NewWSMuxClient(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 		logger:                logger,
 		usageMonitor:          web.NewDataStore(listenAddr, ctx, cfg.SnifferLog, cfg.Sniffer, &cfg.TunnelStatus, logger),
 		clientID:              generateClientID(),
-		tcpProbe:              network.ProbeTCPHealth,
+		tcpProbe:              tcpProbe,
+		nowFn:                 time.Now,
 		tcpDegradedEvictTicks: 3,
 	}
 
@@ -245,14 +291,15 @@ func NewWSMuxClient(parentCtx context.Context, cfg *WsMuxConfig, logger *logrus.
 	for _, p := range paths {
 		epochCtx, epochCancel := context.WithCancel(ctx)
 		w := &clientPathWorker{
-			parent:      client,
-			path:        p,
-			replenishCh: make(chan struct{}, 1),
-			scaleUpCh:   make(chan struct{}, 32),
-			epoch:       1,
-			epochCtx:    epochCtx,
-			epochCancel: epochCancel,
-			sessions:    make(map[*smux.Session]*clientSessionEntry),
+			parent:        client,
+			path:          p,
+			replenishCh:   make(chan struct{}, 1),
+			scaleUpCh:     make(chan struct{}, 32),
+			evictThrottle: newEvictionThrottle(cfg.EvictWindow, cfg.EvictBackoffBase, cfg.EvictBackoffMax),
+			epoch:         1,
+			epochCtx:      epochCtx,
+			epochCancel:   epochCancel,
+			sessions:      make(map[*smux.Session]*clientSessionEntry),
 		}
 		w.desiredPool.Store(int32(p.ConnectionPool))
 		client.workers = append(client.workers, w)
@@ -306,21 +353,43 @@ type clientEvictedSession struct {
 	info      network.TCPHealthInfo
 }
 
+func clampUint16(v int) uint16 {
+	if v <= 0 {
+		return 0
+	}
+	if v > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return uint16(v)
+}
+
+func (c *WsMuxTransport) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
 // probeSessionsHealth inspects live WAN tunnel sockets via TCP_INFO on Linux
-// (no-op elsewhere), updating cached snapshots and conservatively evicting
+// (no-op elsewhere), updating cached snapshots, conservatively evicting
 // severely wedged sockets or persistently degraded outliers when healthy
-// sibling sessions exist on the same path.
+// sibling sessions exist, throttling replenishment during eviction storms, and
+// reporting eviction/health signals over /channel.
 func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 	if c.tcpProbe == nil {
 		return nil
 	}
 
+	now := c.now()
 	var (
-		victims []*clientSessionEntry
-		evicted []clientEvictedSession
+		severeVictims   []*clientSessionEntry
+		degradedVictims []*clientSessionEntry
+		evicted         []clientEvictedSession
 	)
 
 	for _, w := range c.workers {
+		w.flushPendingEvicts()
+
 		w.sessMu.Lock()
 		live := make([]*clientSessionEntry, 0, len(w.sessions))
 		for _, entry := range w.sessions {
@@ -332,6 +401,17 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 		w.sessMu.Unlock()
 
 		if len(live) == 0 {
+			if w.controlUp.Load() && w.evictThrottle.isThrottled() {
+				w.maybeReportPathHealth(now, utils.PathHealthSignal{
+					ActiveSessions:    0,
+					HealthySessions:   0,
+					DegradedSessions:  0,
+					RecentEvictions:   clampUint16(w.evictThrottle.recentCount(now)),
+					TotalTCPEvictions: w.tcpEvictions.Load(),
+					HasWANInfo:        true,
+					Throttled:         true,
+				}, false)
+			}
 			continue
 		}
 
@@ -340,6 +420,7 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 			level network.TCPHealthLevel
 		}
 		outcomes := make(map[*clientSessionEntry]outcome, len(live))
+		hasWANInfo := false
 		for _, entry := range live {
 			if entry.closed.Load() {
 				continue
@@ -347,6 +428,10 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 			info := c.tcpProbe(entry.rawConn)
 			if !info.Supported {
 				continue
+			}
+			if !info.Loopback {
+				hasWANInfo = true
+				w.wanTCPInfoCapable.Store(true)
 			}
 			infoCopy := info
 			entry.lastTCPInfo.Store(&infoCopy)
@@ -369,7 +454,12 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 			}
 		}
 
-		var workerVictims []*clientSessionEntry
+		var (
+			workerVictims       []*clientSessionEntry
+			severeEvictedIDs    []uint64
+			degradedEvictedIDs  []uint64
+			degradedRemainCount int
+		)
 		for _, entry := range live {
 			out, ok := outcomes[entry]
 			if !ok {
@@ -388,6 +478,8 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 					if entry.closed.CompareAndSwap(false, true) {
 						w.tcpEvictions.Add(1)
 						workerVictims = append(workerVictims, entry)
+						degradedVictims = append(degradedVictims, entry)
+						degradedEvictedIDs = append(degradedEvictedIDs, entry.id)
 						evicted = append(evicted, clientEvictedSession{
 							sessionID: entry.id,
 							pathName:  w.path.Name,
@@ -395,6 +487,8 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 							info:      out.info,
 						})
 					}
+				} else {
+					degradedRemainCount++
 				}
 
 			case network.TCPHealthSevere:
@@ -402,6 +496,8 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 				if entry.closed.CompareAndSwap(false, true) {
 					w.tcpEvictions.Add(1)
 					workerVictims = append(workerVictims, entry)
+					severeVictims = append(severeVictims, entry)
+					severeEvictedIDs = append(severeEvictedIDs, entry.id)
 					evicted = append(evicted, clientEvictedSession{
 						sessionID: entry.id,
 						pathName:  w.path.Name,
@@ -418,11 +514,50 @@ func (c *WsMuxTransport) probeSessionsHealth() []clientEvictedSession {
 				delete(w.sessions, v.session)
 			}
 			w.sessMu.Unlock()
-			victims = append(victims, workerVictims...)
 		}
+
+		var (
+			recentEvictions int
+			recovered       bool
+		)
+		progressedStreams := w.progressedStreams.Load()
+		if len(workerVictims) > 0 {
+			recentEvictions = w.evictThrottle.recordEvictions(now, len(workerVictims), healthyCount, w.path.ConnectionPool, progressedStreams)
+		} else {
+			recentEvictions, recovered = w.evictThrottle.maybeRecoverWithTraffic(now, healthyCount, progressedStreams)
+			if recovered {
+				w.desiredPool.Store(int32(w.path.ConnectionPool))
+				w.triggerReplenish()
+			}
+		}
+
+		curEpoch, _ := w.currentEpoch()
+		if len(severeEvictedIDs) > 0 {
+			w.enqueueSessionEvicts(curEpoch, utils.EvictReasonTCPSevere, severeEvictedIDs)
+		}
+		if len(degradedEvictedIDs) > 0 {
+			w.enqueueSessionEvicts(curEpoch, utils.EvictReasonTCPDegraded, degradedEvictedIDs)
+		}
+
+		activeRemain := len(live) - len(workerVictims)
+		if activeRemain < 0 {
+			activeRemain = 0
+		}
+		w.maybeReportPathHealth(now, utils.PathHealthSignal{
+			ActiveSessions:    clampUint16(activeRemain),
+			HealthySessions:   clampUint16(healthyCount),
+			DegradedSessions:  clampUint16(degradedRemainCount),
+			RecentEvictions:   clampUint16(recentEvictions),
+			TotalTCPEvictions: w.tcpEvictions.Load(),
+			HasWANInfo:        hasWANInfo,
+			Throttled:         w.evictThrottle.isThrottled(),
+		}, len(workerVictims) > 0 || recovered)
 	}
 
-	for _, v := range victims {
+	for _, v := range severeVictims {
+		go v.forceCloseReset()
+	}
+	for _, v := range degradedVictims {
 		go v.forceClose()
 	}
 	for _, ev := range evicted {
@@ -456,9 +591,10 @@ func (c *WsMuxTransport) updateTunnelStatus() {
 
 // PathStatus returns a live status snapshot of all configured client paths.
 func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
-	now := time.Now()
+	now := c.now()
 	snapshots := make([]web.PathSnapshot, 0, len(c.workers))
-	activeTier := 0
+	healthyTier := 0
+	fallbackTier := 0
 
 	for _, w := range c.workers {
 		controlUp := w.controlUp.Load()
@@ -514,16 +650,7 @@ func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
 
 		sessions := len(sessionSnaps)
 		up := controlUp && sessions > 0
-
-		state := "down"
-		if up {
-			state = "up"
-			if activeTier == 0 || w.path.Priority < activeTier {
-				activeTier = w.path.Priority
-			}
-		} else if controlUp || sessions > 0 {
-			state = "degraded"
-		}
+		throttled := w.evictThrottle.isThrottled()
 
 		var hbAgeMs int64 = -1
 		if lastNs := w.lastHeartbeatNs.Load(); lastNs > 0 {
@@ -540,7 +667,6 @@ func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
 			RemoteAddr:         w.path.RemoteAddr,
 			EdgeIP:             w.path.EdgeIP,
 			BindIface:          w.path.BindIface,
-			State:              state,
 			Up:                 up,
 			ControlUp:          controlUp,
 			ActiveSessions:     sessions,
@@ -551,10 +677,34 @@ func (c *WsMuxTransport) PathStatus() web.PathStatusReport {
 			DialErrors:         w.dialErrors.Load(),
 			HeartbeatErrors:    w.heartbeatErrors.Load(),
 			TCPEvictions:       w.tcpEvictions.Load(),
+			ClientThrottled:    throttled,
 			Sessions:           sessionSnaps,
 		}
 		web.SummarizeSessions(&snap)
+
+		state := "down"
+		if up {
+			if fallbackTier == 0 || w.path.Priority < fallbackTier {
+				fallbackTier = w.path.Priority
+			}
+			if !throttled && snap.HealthySessions > 0 {
+				state = "up"
+				if healthyTier == 0 || w.path.Priority < healthyTier {
+					healthyTier = w.path.Priority
+				}
+			} else {
+				state = "degraded"
+			}
+		} else if controlUp || sessions > 0 {
+			state = "degraded"
+		}
+		snap.State = state
 		snapshots = append(snapshots, snap)
+	}
+
+	activeTier := healthyTier
+	if activeTier == 0 {
+		activeTier = fallbackTier
 	}
 
 	sort.Slice(snapshots, func(i, j int) bool {
@@ -594,15 +744,304 @@ func (w *clientPathWorker) advanceEpoch() uint64 {
 	return newEpoch
 }
 
-func (w *clientPathWorker) headers(epoch uint64) http.Header {
+func (w *clientPathWorker) headers(epoch uint64, sessionID uint64) http.Header {
 	h := http.Header{}
 	h.Set(utils.HeaderClientID, w.parent.clientID)
 	h.Set(utils.HeaderPathName, w.path.Name)
 	h.Set(utils.HeaderPathPriority, strconv.Itoa(w.path.Priority))
 	h.Set(utils.HeaderPathWeight, strconv.Itoa(w.path.Weight))
 	h.Set(utils.HeaderPathBasePool, strconv.Itoa(w.path.ConnectionPool))
+	h.Set(utils.HeaderPathMaxPool, strconv.Itoa(w.path.MaxPool))
 	h.Set(utils.HeaderPathEpoch, strconv.FormatUint(epoch, 10))
+	if sessionID > 0 {
+		h.Set(utils.HeaderSessionID, strconv.FormatUint(sessionID, 10))
+	}
 	return h
+}
+
+func (w *clientPathWorker) setControlSession(ch chan []byte, cancel context.CancelFunc) {
+	w.controlMu.Lock()
+	w.controlWriteCh = ch
+	w.controlCancel = cancel
+	w.controlMu.Unlock()
+}
+
+func (w *clientPathWorker) setControlWriteChan(ch chan []byte) {
+	w.controlMu.Lock()
+	w.controlWriteCh = ch
+	w.controlMu.Unlock()
+}
+
+func (w *clientPathWorker) hasIdleSession() bool {
+	w.sessMu.Lock()
+	defer w.sessMu.Unlock()
+	for _, entry := range w.sessions {
+		if !entry.closed.Load() && entry.activeStreams.Load() == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *clientPathWorker) sendControlFrame(payload []byte) bool {
+	w.controlMu.Lock()
+	ch := w.controlWriteCh
+	w.controlMu.Unlock()
+	if ch == nil {
+		return false
+	}
+	select {
+	case ch <- payload:
+		return true
+	default:
+		return false
+	}
+}
+
+func evictReasonPriority(r utils.EvictReason) int {
+	switch r {
+	case utils.EvictReasonTCPSevere:
+		return 3
+	case utils.EvictReasonTCPDegraded:
+		return 2
+	case utils.EvictReasonClosed:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// enqueueSessionEvicts records session IDs scoped to epoch and attempts immediate
+// chunked delivery over /channel, retaining entries until the server acknowledges
+// their batch sequence via SG_SessionEvictAck. Stale-epoch calls are ignored, and
+// queue overflow above maxPendingEvicts triggers full epoch reconciliation so no
+// server-side zombie can ever escape silently.
+func (w *clientPathWorker) enqueueSessionEvicts(epoch uint64, reason utils.EvictReason, ids []uint64) {
+	if len(ids) == 0 {
+		return
+	}
+	const maxPendingEvicts = 1024
+
+	curEpoch, _ := w.currentEpoch()
+	overflow := false
+
+	w.pendingEvictMu.Lock()
+	if epoch < curEpoch || epoch < w.pendingEvictEpoch {
+		w.pendingEvictMu.Unlock()
+		return
+	}
+	if epoch > w.pendingEvictEpoch {
+		w.pendingEvictEpoch = epoch
+		w.pendingEvicts = nil
+	}
+	if w.pendingEvicts == nil {
+		w.pendingEvicts = make(map[uint64]*pendingEvictEntry, len(ids))
+	}
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if prev, exists := w.pendingEvicts[id]; exists {
+			if evictReasonPriority(reason) > evictReasonPriority(prev.reason) {
+				prev.reason = reason
+				prev.sentSeq = 0 // resend upgraded severity
+				prev.sentAt = time.Time{}
+			}
+			continue
+		}
+		if len(w.pendingEvicts) >= maxPendingEvicts {
+			overflow = true
+			break
+		}
+		w.pendingEvicts[id] = &pendingEvictEntry{reason: reason}
+	}
+	w.pendingEvictMu.Unlock()
+
+	if overflow {
+		w.reconcileEvictOverflow(epoch)
+		return
+	}
+	w.flushPendingEvicts()
+}
+
+// reconcileEvictOverflow forces a clean epoch bump and control reconnect when
+// unacknowledged evictions exceed maxPendingEvicts so the server atomically
+// drops every session from the old epoch instead of leaking unnotified zombies.
+func (w *clientPathWorker) reconcileEvictOverflow(overflowEpoch uint64) {
+	curEpoch, _ := w.currentEpoch()
+	if overflowEpoch < curEpoch {
+		return
+	}
+	newEpoch := w.advanceEpoch()
+	w.pendingEvictMu.Lock()
+	if newEpoch > w.pendingEvictEpoch {
+		w.pendingEvictEpoch = newEpoch
+		w.pendingEvicts = nil
+	}
+	w.pendingEvictMu.Unlock()
+
+	w.closeAllSessions()
+	w.controlMu.Lock()
+	cancel := w.controlCancel
+	w.controlMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (w *clientPathWorker) resetInFlightEvicts() {
+	w.pendingEvictMu.Lock()
+	for _, e := range w.pendingEvicts {
+		e.sentSeq = 0
+		e.sentAt = time.Time{}
+	}
+	w.pendingEvictMu.Unlock()
+}
+
+func (w *clientPathWorker) ackSessionEvictBatch(seq uint32) {
+	if seq == 0 {
+		return
+	}
+	w.pendingEvictMu.Lock()
+	for id, e := range w.pendingEvicts {
+		if e.sentSeq == seq {
+			delete(w.pendingEvicts, id)
+		}
+	}
+	w.pendingEvictMu.Unlock()
+}
+
+// flushPendingEvicts sends unsent or timed-out pending SG_SessionEvict entries
+// in chunks of at most MaxSessionEvictBatch. Entries stay queued until the
+// server acknowledges their batch sequence via SG_SessionEvictAck.
+func (w *clientPathWorker) flushPendingEvicts() {
+	const evictRetryInterval = 5 * time.Second
+	curEpoch, _ := w.currentEpoch()
+	now := w.parent.now()
+
+	w.pendingEvictMu.Lock()
+	if len(w.pendingEvicts) == 0 {
+		w.pendingEvictMu.Unlock()
+		return
+	}
+	if w.pendingEvictEpoch < curEpoch {
+		// Server evicts all previous-epoch sessions on epoch bump.
+		w.pendingEvicts = nil
+		w.pendingEvictEpoch = curEpoch
+		w.pendingEvictMu.Unlock()
+		return
+	}
+	byReason := make(map[utils.EvictReason][]uint64)
+	for id, e := range w.pendingEvicts {
+		if e.sentSeq == 0 || now.Sub(e.sentAt) >= evictRetryInterval {
+			byReason[e.reason] = append(byReason[e.reason], id)
+		}
+	}
+	w.pendingEvictMu.Unlock()
+
+	reasons := []utils.EvictReason{
+		utils.EvictReasonTCPSevere,
+		utils.EvictReasonTCPDegraded,
+		utils.EvictReasonClosed,
+	}
+	for _, r := range reasons {
+		ids := byReason[r]
+		if len(ids) == 0 {
+			continue
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for start := 0; start < len(ids); start += utils.MaxSessionEvictBatch {
+			end := start + utils.MaxSessionEvictBatch
+			if end > len(ids) {
+				end = len(ids)
+			}
+			batch := ids[start:end]
+
+			w.pendingEvictMu.Lock()
+			w.pendingEvictSeq++
+			if w.pendingEvictSeq == 0 {
+				w.pendingEvictSeq = 1
+			}
+			seq := w.pendingEvictSeq
+			w.pendingEvictMu.Unlock()
+
+			if !w.sendControlFrame(utils.EncodeSessionEvict(r, seq, batch)) {
+				return
+			}
+			w.pendingEvictMu.Lock()
+			if w.pendingEvictEpoch == curEpoch {
+				for _, id := range batch {
+					if e, ok := w.pendingEvicts[id]; ok && e.reason == r {
+						e.sentSeq = seq
+						e.sentAt = now
+					}
+				}
+			}
+			w.pendingEvictMu.Unlock()
+		}
+	}
+}
+
+func (w *clientPathWorker) resetHealthReportState() {
+	w.healthReportMu.Lock()
+	w.hasReportedOnce = false
+	w.lastHealthSentAt = time.Time{}
+	w.healthReportMu.Unlock()
+}
+
+func (w *clientPathWorker) maybeReportPathHealth(now time.Time, sig utils.PathHealthSignal, force bool) bool {
+	const periodicRefresh = 10 * time.Second
+	w.healthReportMu.Lock()
+	shouldSend := force || !w.hasReportedOnce || sig != w.lastHealthSignal || now.Sub(w.lastHealthSentAt) >= periodicRefresh
+	w.healthReportMu.Unlock()
+
+	if !shouldSend {
+		return false
+	}
+	if !w.sendControlFrame(utils.EncodePathHealth(sig)) {
+		return false
+	}
+	w.healthReportMu.Lock()
+	w.hasReportedOnce = true
+	w.lastHealthSignal = sig
+	w.lastHealthSentAt = now
+	w.healthReportMu.Unlock()
+	return true
+}
+
+func (w *clientPathWorker) effectiveBasePool() int {
+	return w.evictThrottle.effectivePool(w.path.ConnectionPool)
+}
+
+func (w *clientPathWorker) onServerPathStateSync(demoted bool) {
+	if demoted {
+		w.evictThrottle.markServerDemoted()
+		w.trimUnusedDesiredPool()
+		return
+	}
+	if w.evictThrottle.clearServerDemoted(w.parent.now()) {
+		w.desiredPool.Store(int32(w.path.ConnectionPool))
+		w.triggerReplenish()
+	}
+}
+
+func (w *clientPathWorker) onProbeHealthy() {
+	w.evictThrottle.recoverOnHealthyProbe()
+	w.desiredPool.Store(int32(w.path.ConnectionPool))
+	active := int(w.activeSessions.Load())
+	if active < 1 {
+		active = 1
+	}
+	w.maybeReportPathHealth(w.parent.now(), utils.PathHealthSignal{
+		ActiveSessions:    clampUint16(active),
+		HealthySessions:   clampUint16(active),
+		DegradedSessions:  0,
+		RecentEvictions:   0,
+		TotalTCPEvictions: w.tcpEvictions.Load(),
+		HasWANInfo:        true,
+		Throttled:         false,
+	}, true)
+	w.triggerReplenish()
 }
 
 func (w *clientPathWorker) run() {
@@ -662,7 +1101,7 @@ func (w *clientPathWorker) runControlLoop() {
 			w.path.EdgeIP,
 			w.path.BindIface,
 			"/channel",
-			w.headers(epoch),
+			w.headers(epoch, 0),
 			w.parent.config.DialTimeOut,
 			w.parent.config.KeepAlive,
 			true,
@@ -691,8 +1130,21 @@ func (w *clientPathWorker) runControlLoop() {
 		backoff = retryBase
 		w.resetSessionDialBackoff()
 
+		// Synchronize authoritative server path state from HTTP 101 headers
+		// BEFORE computing desiredPool or triggering replenish so a restarted
+		// client connecting to an already-demoted path never bursts full dials,
+		// and a server restart clears stale serverDemoted immediately.
+		if respHeaders != nil {
+			switch strings.ToLower(strings.TrimSpace(respHeaders.Get(utils.HeaderPathState))) {
+			case "demoted":
+				w.onServerPathStateSync(true)
+			case "healthy":
+				w.onServerPathStateSync(false)
+			}
+		}
+
 		// Reset desiredPool cleanly on control reconnect so stale bursts don't replay.
-		resetDesired := int32(w.path.ConnectionPool)
+		resetDesired := int32(w.effectiveBasePool())
 		if curActive := w.activeSessions.Load(); curActive > resetDesired {
 			resetDesired = curActive
 		}
@@ -734,7 +1186,16 @@ func (w *clientPathWorker) runControlLoop() {
 }
 
 func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout time.Duration) bool {
+	ctrlCtx, ctrlCancel := context.WithCancel(w.parent.ctx)
+	defer ctrlCancel()
+
 	writeCh := make(chan []byte, 64)
+	w.resetHealthReportState()
+	w.resetInFlightEvicts()
+	w.setControlSession(writeCh, ctrlCancel)
+	defer w.setControlSession(nil, nil)
+	w.flushPendingEvicts()
+
 	readerDone := make(chan struct{})
 	var timedOut atomic.Bool
 	var closing atomic.Bool
@@ -777,6 +1238,20 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 				if !w.canDialSession() {
 					continue
 				}
+				if w.evictThrottle.isThrottled() {
+					// While throttled/demoted, allow dialing exactly 1 dedicated idle
+					// probe socket whenever no idle session exists and no dial is in
+					// flight, bounded by MaxPool (avoids recovery deadlock when >=2
+					// pre-existing sessions carry long-lived streams).
+					inFlight := int(w.activeSessions.Load() + w.dialingSessions.Load())
+					if w.dialingSessions.Load() == 0 && !w.hasIdleSession() && inFlight < w.path.MaxPool {
+						select {
+						case w.scaleUpCh <- struct{}{}:
+						default:
+						}
+					}
+					continue
+				}
 				for {
 					cur := w.desiredPool.Load()
 					inFlight := w.activeSessions.Load() + w.dialingSessions.Load()
@@ -794,6 +1269,24 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 				select {
 				case w.scaleUpCh <- struct{}{}:
 				default:
+				}
+
+			case utils.SG_PathState:
+				if pathState, ok := utils.DecodePathState(msg); ok {
+					switch pathState {
+					case utils.PathStateDemoted:
+						w.onServerPathStateSync(true)
+					case utils.PathStateHealthy:
+						w.onServerPathStateSync(false)
+					case utils.PathStatePromoted:
+						w.parent.logger.Infof("path %q: server confirmed synthetic probe promotion; restoring full pool", w.path.Name)
+						w.onProbeHealthy()
+					}
+				}
+
+			case utils.SG_SessionEvictAck:
+				if ackSeq, ok := utils.DecodeSessionEvictAck(msg); ok {
+					w.ackSessionEvictBatch(ackSeq)
 				}
 
 			case utils.SG_Closed:
@@ -815,7 +1308,7 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 
 	for {
 		select {
-		case <-w.parent.ctx.Done():
+		case <-ctrlCtx.Done():
 			closing.Store(true)
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			_ = conn.WriteMessage(websocket.BinaryMessage, []byte{utils.SG_Closed})
@@ -849,9 +1342,12 @@ func (w *clientPathWorker) serveControlConn(conn *websocket.Conn, readTimeout ti
 }
 
 func (w *clientPathWorker) canDialSession() bool {
+	now := w.parent.now()
+	if !w.evictThrottle.canDial(now) {
+		return false
+	}
 	w.dialBackoffMu.Lock()
 	defer w.dialBackoffMu.Unlock()
-	now := time.Now()
 	return now.After(w.dialNextTryAt) || now.Equal(w.dialNextTryAt)
 }
 
@@ -862,7 +1358,7 @@ func (w *clientPathWorker) recordSessionDialFailure(dialStartedAt time.Time) {
 	if !w.lastBackoffUpdate.IsZero() && dialStartedAt.Before(w.lastBackoffUpdate) {
 		return
 	}
-	now := time.Now()
+	now := w.parent.now()
 	w.lastBackoffUpdate = now
 	if w.dialBackoff <= 0 {
 		w.dialBackoff = w.parent.config.RetryInterval
@@ -894,17 +1390,31 @@ func (w *clientPathWorker) runPoolMaintainer() {
 
 		case <-w.replenishCh:
 			if w.controlUp.Load() && w.canDialSession() {
-				w.spawnUpTo(w.path.ConnectionPool)
+				w.spawnUpTo(w.effectiveBasePool())
 			}
 
 		case <-replenishTicker.C:
+			w.flushPendingEvicts()
 			w.trimUnusedDesiredPool()
 			if w.controlUp.Load() && w.canDialSession() {
-				w.spawnUpTo(w.path.ConnectionPool)
+				w.spawnUpTo(w.effectiveBasePool())
 			}
 
 		case <-w.scaleUpCh:
 			if w.controlUp.Load() && w.canDialSession() {
+				if w.evictThrottle.isThrottled() {
+					if w.dialingSessions.Load() == 0 && !w.hasIdleSession() {
+						probeTarget := int(w.activeSessions.Load()) + 1
+						if probeTarget < 1 {
+							probeTarget = 1
+						}
+						if probeTarget > w.path.MaxPool {
+							probeTarget = w.path.MaxPool
+						}
+						w.spawnUpTo(probeTarget)
+					}
+					continue
+				}
 				target := int(w.desiredPool.Load())
 				if target < w.path.ConnectionPool {
 					target = w.path.ConnectionPool
@@ -921,7 +1431,7 @@ func (w *clientPathWorker) runPoolMaintainer() {
 // trimUnusedDesiredPool keeps desiredPool aligned with actual active+dialing
 // sessions (floored at ConnectionPool) after the server drains surplus idle sessions.
 func (w *clientPathWorker) trimUnusedDesiredPool() {
-	basePool := int32(w.path.ConnectionPool)
+	basePool := int32(w.effectiveBasePool())
 	for {
 		cur := w.desiredPool.Load()
 		if cur <= basePool {
@@ -978,9 +1488,10 @@ func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch u
 	}
 	defer finishDial()
 
-	dialStartedAt := time.Now()
-	w.parent.logger.Debugf("path %q: initiating new %s tunnel session to %s (epoch=%d)",
-		w.path.Name, w.parent.config.Mode, w.path.RemoteAddr, epoch)
+	dialStartedAt := w.parent.now()
+	sessionID := w.parent.nextSessionID.Add(1)
+	w.parent.logger.Debugf("path %q: initiating new %s tunnel session #%d to %s (epoch=%d)",
+		w.path.Name, w.parent.config.Mode, sessionID, w.path.RemoteAddr, epoch)
 
 	tunnelWSConn, _, err := network.WebSocketDialerWithHeaders(
 		epochCtx,
@@ -988,7 +1499,7 @@ func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch u
 		w.path.EdgeIP,
 		w.path.BindIface,
 		"/tunnel",
-		w.headers(epoch),
+		w.headers(epoch, sessionID),
 		w.parent.config.DialTimeOut,
 		w.parent.config.KeepAlive,
 		w.parent.config.Nodelay,
@@ -1039,7 +1550,7 @@ func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch u
 	w.resetSessionDialBackoff()
 
 	entry := &clientSessionEntry{
-		id:      w.parent.nextSessionID.Add(1),
+		id:      sessionID,
 		session: session,
 		rawConn: rawConn,
 		wsConn:  tunnelWSConn,
@@ -1061,6 +1572,11 @@ func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch u
 		delete(w.sessions, session)
 		w.sessMu.Unlock()
 		w.activeSessions.Add(-1)
+		// If this session ended outside probeSessionsHealth (e.g. WAN EOF/reset),
+		// queue an eviction notice over /channel so a proxy-fronted server drops any zombie immediately.
+		if entry.closed.CompareAndSwap(false, true) && epochCtx.Err() == nil {
+			w.enqueueSessionEvicts(epoch, utils.EvictReasonClosed, []uint64{entry.id})
+		}
 		entry.forceClose()
 		w.trimUnusedDesiredPool()
 		if w.controlUp.Load() && epochCtx.Err() == nil {
@@ -1084,18 +1600,105 @@ func (w *clientPathWorker) dialAndServeSession(epochCtx context.Context, epoch u
 			continue
 		}
 
+		if remoteAddr == utils.ProbeStreamTarget {
+			go w.handleProbeStream(entry, stream)
+			continue
+		}
+
 		entry.activeStreams.Add(1)
 		w.activeStreams.Add(1)
 		w.totalStreams.Add(1)
 		go func(e *clientSessionEntry, st *smux.Stream, target string) {
 			defer e.activeStreams.Add(-1)
 			defer w.activeStreams.Add(-1)
-			w.parent.localDialer(st, target)
+			w.parent.localDialer(st, target, func() {
+				w.progressedStreams.Add(1)
+			})
 		}(entry, stream, remoteAddr)
 	}
 }
 
-func (c *WsMuxTransport) localDialer(stream *smux.Stream, remoteAddr string) {
+func (w *clientPathWorker) handleProbeStream(entry *clientSessionEntry, stream *smux.Stream) {
+	const maxHealthyProbeRetrans = 4
+
+	knownWAN := w.wanTCPInfoCapable.Load()
+	if !knownWAN {
+		if cached := entry.lastTCPInfo.Load(); cached != nil && cached.Supported && !cached.Loopback {
+			knownWAN = true
+			w.wanTCPInfoCapable.Store(true)
+		}
+	}
+
+	var preInfo network.TCPHealthInfo
+	if w.parent.tcpProbe != nil {
+		preInfo = w.parent.tcpProbe(entry.rawConn)
+		if preInfo.Supported && !preInfo.Loopback {
+			knownWAN = true
+			w.wanTCPInfoCapable.Store(true)
+		}
+	}
+
+	err := utils.HandleProbeStream(stream, func() byte {
+		if w.parent.tcpProbe == nil {
+			if knownWAN {
+				return utils.ProbeStatusUnavailable
+			}
+			return byte(network.TCPHealthHealthy)
+		}
+		postInfo := w.parent.tcpProbe(entry.rawConn)
+		if postInfo.Supported && !postInfo.Loopback {
+			knownWAN = true
+			w.wanTCPInfoCapable.Store(true)
+		}
+		// On WAN-capable platforms, require BOTH pre-transfer and post-transfer
+		// TCP_INFO samples so neither missing post-ACK state nor skipped
+		// TotalRetrans delta verification can masquerade as healthy.
+		if knownWAN && (!preInfo.Supported || !postInfo.Supported) {
+			return utils.ProbeStatusUnavailable
+		}
+		if !postInfo.Supported {
+			return byte(network.TCPHealthHealthy)
+		}
+		infoCopy := postInfo
+		entry.lastTCPInfo.Store(&infoCopy)
+		tcpLevel := network.ClassifyTCPHealth(postInfo)
+		// After ProbeAckByte arrives Unacked is usually 0, so also reject
+		// links that incurred heavy retransmissions during the 64 KB probe.
+		if tcpLevel == network.TCPHealthHealthy && !postInfo.Loopback && preInfo.Supported &&
+			postInfo.TotalRetrans >= preInfo.TotalRetrans &&
+			postInfo.TotalRetrans-preInfo.TotalRetrans >= maxHealthyProbeRetrans {
+			tcpLevel = network.TCPHealthDegraded
+		}
+		if tcpLevel != network.TCPHealthHealthy {
+			entry.tcpDegraded.Store(true)
+		} else {
+			entry.tcpDegraded.Store(false)
+			entry.tcpDegradedTicks.Store(0)
+		}
+		return byte(tcpLevel)
+	}, w.parent.config.ProbeStreamTimeout)
+	if err != nil {
+		w.parent.logger.Debugf("path %q: synthetic probe stream on session #%d failed: %v", w.path.Name, entry.id, err)
+	}
+	// Do not prematurely clear eviction throttling here: wait for the server's
+	// authoritative SG_PathState(promoted) confirmation once completeProbe promotes.
+}
+
+type streamProgressConn struct {
+	net.Conn
+	once       sync.Once
+	onProgress func()
+}
+
+func (c *streamProgressConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.onProgress != nil {
+		c.once.Do(c.onProgress)
+	}
+	return n, err
+}
+
+func (c *WsMuxTransport) localDialer(stream *smux.Stream, remoteAddr string, onProgress func()) {
 	port, resolvedAddr, err := network.ResolveRemoteAddr(remoteAddr)
 	if err != nil {
 		c.logger.Infof("failed to resolve remote port: %v", err)
@@ -1118,5 +1721,9 @@ func (c *WsMuxTransport) localDialer(stream *smux.Stream, remoteAddr string) {
 
 	c.logger.Debugf("connected to local address %s successfully", remoteAddr)
 
-	handlers.TCPConnectionHandler(c.ctx, false, stream, localConnection, c.logger, c.usageMonitor, int(port), c.config.Sniffer)
+	var tunnelConn net.Conn = stream
+	if onProgress != nil {
+		tunnelConn = &streamProgressConn{Conn: stream, onProgress: onProgress}
+	}
+	handlers.TCPConnectionHandler(c.ctx, false, tunnelConn, localConnection, c.logger, c.usageMonitor, int(port), c.config.Sniffer)
 }
